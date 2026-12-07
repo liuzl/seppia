@@ -68,7 +68,7 @@ Facts read(int device_index) {
 
     const int cc = f.cc();
     f.has_fp8 = (cc >= 89);
-    f.has_pdl = (cc >= 90);
+    f.has_pdl = (cc >= 90 && cc != 121);
 
 #if CUDART_VERSION >= 13040
     f.has_l2_evict_first =
@@ -84,7 +84,7 @@ Facts read(int device_index) {
         cluster_attr = 0;
     }
 #endif
-    f.has_clusters = (cc >= 90 && cluster_attr != 0);
+    f.has_clusters = (cc >= 90 && cc != 121 && cluster_attr != 0);
 
 #if CUDART_VERSION >= 12080
     f.has_graph_conditionals =
@@ -94,7 +94,7 @@ Facts read(int device_index) {
 #endif
 
 #ifdef SEPPIA_HAS_SM120A
-    f.has_block_scaled_mma = (cc == 120);
+    f.has_block_scaled_mma = (cc == 120 || cc == 121);
 #else
     f.has_block_scaled_mma = false;
 #endif

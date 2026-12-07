@@ -279,7 +279,7 @@ __device__ __forceinline__ void mma_m16n8k32_s8_z(int32_t (&d)[4], const uint32_
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(z));
 }
 
-#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM100_ALL)
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL) || defined(__CUDA_ARCH_FEAT_SM100_ALL)
 __device__ __forceinline__ void f16x2_from_e2m1x4(uint32_t w, uint32_t (&h)[4]) {
     asm("{\n"
         ".reg .b8 b0, b1, b2, b3;\n"
@@ -378,7 +378,7 @@ __device__ __forceinline__ __nv_bfloat162 mxfp8_scale_bf16x2(uint8_t s) {
 
 __device__ __forceinline__ void decode_fast_chunk(const FastChunk<0>& ch, float factor,
                                                   uint32_t (&o)[16]) {
-#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM100_ALL)
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL) || defined(__CUDA_ARCH_FEAT_SM100_ALL)
     const uint32_t s2 = fp8x::e4m3x2_to_f16x2(ch.s);
     const __half2 sc = *reinterpret_cast<const __half2*>(&s2);
     const __half2 slo = __low2half2(sc);
@@ -481,7 +481,7 @@ __device__ __forceinline__ void mma_fast_chunks(const FastChunk<k_fmt>& r0,
                                                 const FastChunk<k_fmt>& r1, float factor,
                                                 const uint32_t (&x)[16], float (&d)[4]) {
     if constexpr (k_fmt == 0) {
-#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM100_ALL)
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL) || defined(__CUDA_ARCH_FEAT_SM100_ALL)
         uint32_t a[16];
         uint32_t b[16];
         decode_fast_chunk(r0, factor, a);
