@@ -776,6 +776,98 @@ void test_response_format_parsing_and_toggle() {
     server.stop();
 }
 
+void test_anthropic_messages_and_openai_responses() {
+    const text::ChatFormat fmt = make_qwen_chat_format();
+    FakeConfig cfg;
+    cfg.model_id = "qwen4-test";
+    cfg.max_ctx_tokens = 65536;
+    cfg.responder = [&](const Prompt& p) {
+        const std::string rendered = fmt.tokenizer().decode(p.ids);
+        if (rendered.find("get_weather") != std::string::npos) {
+            return fmt.tokenizer().encode(
+                "</think>\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\nHangzhou\n</parameter>\n</function>\n</tool_call><|im_end|>",
+                true);
+        }
+        return fmt.tokenizer().encode("</think>\n\nhello from seppia<|im_end|>", true);
+    };
+    FakeEngine engine(std::move(cfg));
+    serve::Server server(engine, fmt, {});
+    SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+    server.start();
+
+    httplib::Client cli("127.0.0.1", server.port());
+    cli.set_read_timeout(5, 0);
+
+    // 1. /v1/messages/count_tokens
+    const Json count_req = {
+        {"model", "qwen4-test"},
+        {"system", "You are helpful."},
+        {"messages", Json::array({Json{{"role", "user"}, {"content", "hi"}}})},
+    };
+    const auto ct_res = cli.Post("/v1/messages/count_tokens", count_req.dump(), "application/json");
+    SEPPIA_TEST_CHECK(ct_res != nullptr && ct_res->status == 200);
+    SEPPIA_TEST_CHECK(Json::parse(ct_res->body).at("input_tokens").get<int>() > 0);
+
+    // 2. /v1/messages non-stream
+    const Json anth_req = {
+        {"model", "qwen4-test"},
+        {"max_tokens", 128},
+        {"messages", Json::array({Json{{"role", "user"}, {"content", "hi"}}})},
+    };
+    const auto m_res = cli.Post("/v1/messages", anth_req.dump(), "application/json");
+    SEPPIA_TEST_CHECK(m_res != nullptr && m_res->status == 200);
+    const Json m_body = Json::parse(m_res->body);
+    SEPPIA_TEST_EQ(m_body.at("type").get<std::string>(), "message");
+    SEPPIA_TEST_EQ(m_body.at("stop_reason").get<std::string>(), "end_turn");
+    SEPPIA_TEST_EQ(m_body.at("content").at(0).at("text").get<std::string>(), "hello from seppia");
+
+    // 3. /v1/messages stream + tool_use
+    const Json anth_tool_req = {
+        {"model", "qwen4-test"},
+        {"max_tokens", 128},
+        {"stream", true},
+        {"system", Json::array({Json{{"type", "text"}, {"text", "Use tools when asked. "}}})},
+        {"tools", Json::array({Json{
+                      {"name", "get_weather"},
+                      {"description", "Get weather"},
+                      {"input_schema", {{"type", "object"}, {"properties", {{"city", {{"type", "string"}}}}}}},
+                  }})},
+        {"messages", Json::array({Json{{"role", "user"}, {"content", "Check weather in Hangzhou please"}}})},
+    };
+    const auto ms_res = cli.Post("/v1/messages", anth_tool_req.dump(), "application/json");
+    SEPPIA_TEST_CHECK(ms_res != nullptr && ms_res->status == 200);
+    SEPPIA_TEST_CHECK(ms_res->body.find("event: message_start") != std::string::npos);
+    SEPPIA_TEST_CHECK(ms_res->body.find("event: content_block_start") != std::string::npos);
+    SEPPIA_TEST_CHECK(ms_res->body.find("\"tool_use\"") != std::string::npos);
+    SEPPIA_TEST_CHECK(ms_res->body.find("event: message_stop") != std::string::npos);
+
+    // 4. /v1/responses non-stream
+    const Json resp_req = {
+        {"model", "qwen4-test"},
+        {"instructions", "Be concise."},
+        {"input", "hi"},
+        {"max_output_tokens", 128},
+    };
+    const auto r_res = cli.Post("/v1/responses", resp_req.dump(), "application/json");
+    SEPPIA_TEST_CHECK(r_res != nullptr && r_res->status == 200);
+    const Json r_body = Json::parse(r_res->body);
+    SEPPIA_TEST_EQ(r_body.at("object").get<std::string>(), "response");
+    SEPPIA_TEST_EQ(r_body.at("status").get<std::string>(), "completed");
+    SEPPIA_TEST_EQ(r_body.at("output").at(0).at("content").at(0).at("text").get<std::string>(),
+                   "hello from seppia");
+
+    // 5. /v1/responses stream
+    Json resp_stream_req = resp_req;
+    resp_stream_req["stream"] = true;
+    const auto rs_res = cli.Post("/v1/responses", resp_stream_req.dump(), "application/json");
+    SEPPIA_TEST_CHECK(rs_res != nullptr && rs_res->status == 200);
+    SEPPIA_TEST_CHECK(rs_res->body.find("event: response.created") != std::string::npos);
+    SEPPIA_TEST_CHECK(rs_res->body.find("event: response.output_text.delta") != std::string::npos);
+    SEPPIA_TEST_CHECK(rs_res->body.find("event: response.completed") != std::string::npos);
+
+    server.stop();
+}
+
 }  // namespace
 
 int main() {
@@ -787,5 +879,6 @@ int main() {
         test_qwen_tool_calls_http();
         test_inkling_tool_calls_http();
         test_response_format_parsing_and_toggle();
+        test_anthropic_messages_and_openai_responses();
     });
 }
