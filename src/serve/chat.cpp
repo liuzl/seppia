@@ -371,7 +371,7 @@ void ChatService::complete(const httplib::Request& req, httplib::Response& res, 
                         ex, [&transport] { return transport.poll(); },
                         [&writer, &ex](std::vector<text::Delta>& deltas) {
                             const int n = ex.parser.num_tokens();
-                            for (const text::Delta& delta : deltas) writer->write_delta(delta, n);
+                            for (const text::Delta& delta : text::merge_deltas(deltas)) writer->write_delta(delta, n);
                         });
                 } catch (const ClientDisconnected&) {
                     scheduler_.withdraw(ex.job);
