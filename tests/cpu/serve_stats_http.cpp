@@ -1,6 +1,6 @@
 #include "core/host/log.h"
 #include "engine/host/fake.h"
-#include "serve/adapters.h"
+#include "serve/protocol.h"
 #include "serve/http.h"
 #include "text/chat.h"
 #include "test_chat_format.h"
@@ -702,7 +702,9 @@ void test_response_format_parsing_and_toggle() {
     {
         Json b = base;
         b["response_format"] = Json{{"type", "text"}};
-        SEPPIA_TEST_CHECK(!serve::parse_request(b, fmt, 4096, {}, {}, false).response_format.is_constrained());
+        SEPPIA_TEST_CHECK(
+            !serve::parse_request(b, fmt, 4096, {}, {}, serve::ParseOptions{.structured_outputs = false})
+                 .response_format.is_constrained());
     }
     {
         Json b = base;
@@ -739,7 +741,8 @@ void test_response_format_parsing_and_toggle() {
         b["response_format"] = rf_val;
         bool threw = false;
         try {
-            (void)serve::parse_request(b, fmt, 4096, {}, {}, enabled);
+            (void)serve::parse_request(b, fmt, 4096, {}, {},
+                                       serve::ParseOptions{.structured_outputs = enabled});
         } catch (const serve::BadRequest& e) {
             const bool msg_ok = substr.empty() ||
                                 std::string_view(e.what()).find(substr) != std::string_view::npos;
@@ -833,7 +836,6 @@ void test_anthropic_messages_and_openai_responses() {
     httplib::Client cli("127.0.0.1", server.port());
     cli.set_read_timeout(5, 0);
 
-    // 1. /v1/messages/count_tokens
     const Json count_req = {
         {"model", "qwen4-test"},
         {"system", "You are helpful."},
@@ -843,7 +845,6 @@ void test_anthropic_messages_and_openai_responses() {
     SEPPIA_TEST_CHECK(ct_res != nullptr && ct_res->status == 200);
     SEPPIA_TEST_CHECK(Json::parse(ct_res->body).at("input_tokens").get<int>() > 0);
 
-    // 2. /v1/messages non-stream
     const Json anth_req = {
         {"model", "qwen4-test"},
         {"max_tokens", 128},
@@ -856,7 +857,6 @@ void test_anthropic_messages_and_openai_responses() {
     SEPPIA_TEST_EQ(m_body.at("stop_reason").get<std::string>(), "end_turn");
     SEPPIA_TEST_EQ(m_body.at("content").at(0).at("text").get<std::string>(), "hello from seppia");
 
-    // 3. /v1/messages stream + tool_use
     const Json anth_tool_req = {
         {"model", "qwen4-test"},
         {"max_tokens", 128},
@@ -883,7 +883,6 @@ void test_anthropic_messages_and_openai_responses() {
     }
     SEPPIA_TEST_CHECK(saw_tool_use_block);
 
-    // 4. /v1/responses non-stream
     const Json resp_req = {
         {"model", "qwen4-test"},
         {"instructions", "Be concise."},
@@ -898,7 +897,6 @@ void test_anthropic_messages_and_openai_responses() {
     SEPPIA_TEST_EQ(r_body.at("output").at(0).at("content").at(0).at("text").get<std::string>(),
                    "hello from seppia");
 
-    // 5. /v1/responses stream
     Json resp_stream_req = resp_req;
     resp_stream_req["stream"] = true;
     const auto rs_res = cli.Post("/v1/responses", resp_stream_req.dump(), "application/json");
@@ -907,7 +905,6 @@ void test_anthropic_messages_and_openai_responses() {
     SEPPIA_TEST_CHECK(rs_res->body.find("event: response.output_text.delta") != std::string::npos);
     SEPPIA_TEST_CHECK(rs_res->body.find("event: response.completed") != std::string::npos);
 
-    // 5b. /v1/responses stream + function_call
     const Json resp_tool_req = {
         {"model", "qwen4-test"},
         {"instructions", "Use tools."},
@@ -933,7 +930,6 @@ void test_anthropic_messages_and_openai_responses() {
     SEPPIA_TEST_CHECK(rts_res->body.find("\"sequence_number\":0") != std::string::npos);
     SEPPIA_TEST_CHECK(rts_res->body.find("event: response.completed") != std::string::npos);
 
-    // 6. Multi-turn Anthropic tool_result with is_error + thinking + assistant message/function_call merge
     const Json anth_multi = serve::anthropic_to_chat_body(Json{
         {"max_tokens", 64},
         {"messages", Json::array({
@@ -963,7 +959,6 @@ void test_anthropic_messages_and_openai_responses() {
     SEPPIA_TEST_EQ(resp_merged.at("messages").at(2).at("content").get<std::string>(), "Checking.");
     SEPPIA_TEST_EQ(resp_merged.at("messages").at(2).at("tool_calls").size(), std::size_t{1});
 
-    // 7. 400 validation on missing required fields, unsupported tools, and Anthropic error envelope
     const auto bad_m = cli.Post("/v1/messages", R"({"messages":[{"role":"user","content":"hi"}]})", "application/json");
     SEPPIA_TEST_CHECK(bad_m != nullptr && bad_m->status == 400);
     const Json bad_m_json = Json::parse(bad_m->body);
@@ -995,7 +990,6 @@ void test_anthropic_messages_and_openai_responses() {
     SEPPIA_TEST_CHECK(bad_json_m != nullptr && bad_json_m->status == 400);
     SEPPIA_TEST_EQ(Json::parse(bad_json_m->body).at("type").get<std::string>(), "error");
 
-    // 8. Responses max_output_tokens cut-off -> status: "incomplete"
     Json trunc_req = resp_req;
     trunc_req["max_output_tokens"] = 1;
     const auto trunc_res = cli.Post("/v1/responses", trunc_req.dump(), "application/json");
@@ -1018,7 +1012,6 @@ void test_anthropic_messages_and_openai_responses() {
         SEPPIA_TEST_EQ(trunc_events[i].data.at("sequence_number").get<std::size_t>(), i);
     }
 
-    // 9. Thinking / reasoning_content across Anthropic and Responses (non-stream + stream)
     const Json anth_think_req = {
         {"model", "qwen4-test"},
         {"max_tokens", 128},
@@ -1062,7 +1055,6 @@ void test_anthropic_messages_and_openai_responses() {
     SEPPIA_TEST_EQ(rt_body.at("output").at(1).at("type").get<std::string>(), "message");
     SEPPIA_TEST_CHECK(rt_body.at("output").at(1).at("id").get<std::string>().ends_with("_1"));
 
-    // 10. Anthropic stop_sequences -> stop_reason: "stop_sequence" + matched string
     Json anth_stop_req = anth_req;
     anth_stop_req["stop_sequences"] = Json::array({"from"});
     const auto mstop_res = cli.Post("/v1/messages", anth_stop_req.dump(), "application/json");
@@ -1086,7 +1078,6 @@ void test_anthropic_messages_and_openai_responses() {
     }
     SEPPIA_TEST_CHECK(saw_stop_seq_delta);
 
-    // 11. Reject unsupported content blocks, missing json_schema, and preserve function_call_output images
     const auto bad_doc = cli.Post(
         "/v1/messages",
         R"({"model":"qwen4-test","max_tokens":16,"messages":[{"role":"user","content":[{"type":"document","source":{}}]}]})",
@@ -1118,6 +1109,92 @@ void test_anthropic_messages_and_openai_responses() {
     SEPPIA_TEST_EQ(resp_img_tool.at("messages").at(2).at("role").get<std::string>(), "user");
     SEPPIA_TEST_EQ(resp_img_tool.at("messages").at(2).at("content").at(0).at("type").get<std::string>(),
                    "input_image");
+
+    const auto bad_resp_item = cli.Post(
+        "/v1/responses",
+        R"({"model":"qwen4-test","input":[{"type":"unknown_item","foo":"bar"}]})",
+        "application/json");
+    SEPPIA_TEST_CHECK(bad_resp_item != nullptr && bad_resp_item->status == 400);
+
+    const auto bad_anth_asst = cli.Post(
+        "/v1/messages",
+        R"({"model":"qwen4-test","max_tokens":16,"messages":[{"role":"assistant","content":[{"type":"unknown_block"}]}]})",
+        "application/json");
+    SEPPIA_TEST_CHECK(bad_anth_asst != nullptr && bad_anth_asst->status == 400);
+
+    const auto bad_tool_out_num = cli.Post(
+        "/v1/responses",
+        R"({"model":"qwen4-test","input":[{"type":"function_call_output","call_id":"c1","output":123}]})",
+        "application/json");
+    SEPPIA_TEST_CHECK(bad_tool_out_num != nullptr && bad_tool_out_num->status == 400);
+
+    const Json anth_ordered = serve::anthropic_to_chat_body(Json{
+        {"max_tokens", 32},
+        {"messages",
+         Json::array({Json{{"role", "user"},
+                           {"content", Json::array({
+                                           Json{{"type", "text"}, {"text", "before"}},
+                                           Json{{"type", "tool_result"},
+                                                {"tool_use_id", "tu_1"},
+                                                {"content",
+                                                 Json::array({
+                                                     Json{{"type", "text"}, {"text", "ok"}},
+                                                     Json{{"type", "image"},
+                                                          {"source", {{"type", "base64"}}}},
+                                                 })}},
+                                           Json{{"type", "text"}, {"text", "after"}},
+                                       })}}})},
+    });
+    SEPPIA_TEST_EQ(anth_ordered.at("messages").size(), std::size_t{4});
+    SEPPIA_TEST_EQ(anth_ordered.at("messages").at(0).at("role").get<std::string>(), "user");
+    SEPPIA_TEST_EQ(
+        anth_ordered.at("messages").at(0).at("content").at(0).at("text").get<std::string>(),
+        "before");
+    SEPPIA_TEST_EQ(anth_ordered.at("messages").at(1).at("role").get<std::string>(), "tool");
+    SEPPIA_TEST_EQ(anth_ordered.at("messages").at(1).at("content").get<std::string>(), "ok");
+    SEPPIA_TEST_EQ(anth_ordered.at("messages").at(2).at("role").get<std::string>(), "user");
+    SEPPIA_TEST_EQ(
+        anth_ordered.at("messages").at(2).at("content").at(0).at("type").get<std::string>(),
+        "image");
+    SEPPIA_TEST_EQ(anth_ordered.at("messages").at(3).at("role").get<std::string>(), "user");
+    SEPPIA_TEST_EQ(
+        anth_ordered.at("messages").at(3).at("content").at(0).at("text").get<std::string>(),
+        "after");
+
+    struct BufferSink final : serve::SseSink {
+        std::string buf;
+        void write(std::string_view payload) override { buf.append(payload); }
+    };
+    {
+        BufferSink sink;
+        auto w = serve::make_anthropic_sse_writer(sink, "j1", "qwen4-test", 5);
+        w->finish("stop", std::nullopt, 0);
+        const std::vector<NamedSseEvent> evs = parse_named_sse(sink.buf);
+        SEPPIA_TEST_EQ(evs.size(), std::size_t{5});
+        SEPPIA_TEST_EQ(evs.at(1).event, "content_block_start");
+        SEPPIA_TEST_EQ(evs.at(1).data.at("content_block").at("type").get<std::string>(), "text");
+        SEPPIA_TEST_EQ(evs.at(2).event, "content_block_stop");
+    }
+    {
+        BufferSink sink;
+        auto w = serve::make_anthropic_sse_writer(sink, "j2", "qwen4-test", 5);
+        w->write_delta(text::Delta{.content = "partial"}, 1);
+        w->fail("boom", 1);
+        const std::vector<NamedSseEvent> evs = parse_named_sse(sink.buf);
+        SEPPIA_TEST_CHECK(evs.size() >= std::size_t{4});
+        SEPPIA_TEST_EQ(evs.at(evs.size() - 2).event, "content_block_stop");
+        SEPPIA_TEST_EQ(evs.back().event, "error");
+    }
+    {
+        BufferSink sink;
+        auto w = serve::make_responses_sse_writer(sink, "j3", 1000, "qwen4-test", 7);
+        w->write_delta(text::Delta{.content = "partial"}, 1);
+        w->fail("boom", 3);
+        const std::vector<NamedSseEvent> evs = parse_named_sse(sink.buf);
+        SEPPIA_TEST_EQ(evs.back().event, "response.failed");
+        SEPPIA_TEST_EQ(
+            evs.back().data.at("response").at("usage").at("output_tokens").get<int>(), 3);
+    }
 
     server.stop();
 }
