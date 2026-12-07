@@ -1075,6 +1075,39 @@ void test_anthropic_messages_and_openai_responses() {
     }
     SEPPIA_TEST_CHECK(saw_stop_seq_delta);
 
+    // 11. Reject unsupported content blocks, missing json_schema, and preserve function_call_output images
+    const auto bad_doc = cli.Post(
+        "/v1/messages",
+        R"({"model":"qwen4-test","max_tokens":16,"messages":[{"role":"user","content":[{"type":"document","source":{}}]}]})",
+        "application/json");
+    SEPPIA_TEST_CHECK(bad_doc != nullptr && bad_doc->status == 400);
+
+    const auto bad_file = cli.Post(
+        "/v1/responses",
+        R"({"model":"qwen4-test","input":[{"role":"user","content":[{"type":"input_file","file_id":"f1"}]}]})",
+        "application/json");
+    SEPPIA_TEST_CHECK(bad_file != nullptr && bad_file->status == 400);
+
+    const auto bad_schema = cli.Post(
+        "/v1/responses",
+        R"({"model":"qwen4-test","input":"hi","text":{"format":{"type":"json_schema","name":"x"}}})",
+        "application/json");
+    SEPPIA_TEST_CHECK(bad_schema != nullptr && bad_schema->status == 400);
+
+    const Json resp_img_tool = serve::responses_to_chat_body(Json{
+        {"input", Json::array({
+                      Json{{"type", "function_call"}, {"call_id", "c1"}, {"name", "snap"}, {"arguments", "{}"}},
+                      Json{{"type", "function_call_output"},
+                           {"call_id", "c1"},
+                           {"output", Json::array({Json{{"type", "input_image"},
+                                                        {"image_url", "https://example.com/a.png"}}})}},
+                  })},
+    });
+    SEPPIA_TEST_EQ(resp_img_tool.at("messages").at(1).at("role").get<std::string>(), "tool");
+    SEPPIA_TEST_EQ(resp_img_tool.at("messages").at(2).at("role").get<std::string>(), "user");
+    SEPPIA_TEST_EQ(resp_img_tool.at("messages").at(2).at("content").at(0).at("type").get<std::string>(),
+                   "input_image");
+
     server.stop();
 }
 
