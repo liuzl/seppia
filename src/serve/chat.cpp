@@ -139,7 +139,8 @@ class AnthropicSseWriter final {
                     "content_block_start",
                     Json{{"type", "content_block_start"},
                          {"index", block_index_},
-                         {"content_block", {{"type", "thinking"}, {"thinking", ""}}}}));
+                         {"content_block",
+                          {{"type", "thinking"}, {"thinking", ""}, {"signature", ""}}}}));
             }
             transport_.write(sse_event_frame(
                 "content_block_delta",
@@ -332,34 +333,39 @@ class ResponsesSseWriter final {
         }
     }
 
-    void finish(int output_tokens) {
-        close_item();
+    void finish(const std::optional<std::string>& finish_reason, int output_tokens) {
+        const bool is_incomplete = finish_reason.has_value() && *finish_reason == "length";
+        close_item(is_incomplete ? "incomplete" : "completed");
         if (completed_output_.empty()) {
             completed_output_.push_back(Json{
                 {"id", "msg_" + job_id_ + "_0"},
                 {"type", "message"},
-                {"status", "completed"},
+                {"status", is_incomplete ? "incomplete" : "completed"},
                 {"role", "assistant"},
                 {"content", Json::array({Json{{"type", "output_text"},
                                               {"text", ""},
                                               {"annotations", Json::array()}}})}});
         }
-        Json completed{{"id", "resp_" + job_id_},
-                       {"object", "response"},
-                       {"created_at", created_},
-                       {"status", "completed"},
-                       {"model", model_id_},
-                       {"output", completed_output_},
-                       {"usage",
-                        {{"input_tokens", input_tokens_},
-                         {"output_tokens", output_tokens},
-                         {"total_tokens", input_tokens_ + output_tokens}}}};
-        send_event("response.completed",
-                   Json{{"type", "response.completed"}, {"response", std::move(completed)}});
+        const std::string status = is_incomplete ? "incomplete" : "completed";
+        Json terminal{{"id", "resp_" + job_id_},
+                      {"object", "response"},
+                      {"created_at", created_},
+                      {"status", status},
+                      {"model", model_id_},
+                      {"output", completed_output_},
+                      {"usage",
+                       {{"input_tokens", input_tokens_},
+                        {"output_tokens", output_tokens},
+                        {"total_tokens", input_tokens_ + output_tokens}}}};
+        if (is_incomplete) {
+            terminal["incomplete_details"] = Json{{"reason", "max_output_tokens"}};
+        }
+        const char* event_name = is_incomplete ? "response.incomplete" : "response.completed";
+        send_event(event_name, Json{{"type", event_name}, {"response", std::move(terminal)}});
     }
 
     void fail(std::string_view message, int output_tokens) {
-        close_item();
+        close_item("incomplete");
         Json failed = responses_object_json(job_id_, created_, model_id_, {}, input_tokens_,
                                             output_tokens, "failed");
         failed["error"] = Json{{"code", "server_error"}, {"message", message}};
@@ -375,7 +381,7 @@ class ResponsesSseWriter final {
         transport_.write(sse_event_frame(event, payload));
     }
 
-    void close_item() {
+    void close_item(std::string_view item_status = "completed") {
         if (item_ == Item::none) return;
         if (item_ == Item::reasoning) {
             send_event("response.reasoning_summary_text.done",
@@ -392,7 +398,7 @@ class ResponsesSseWriter final {
                             {"part", {{"type", "summary_text"}, {"text", item_reasoning_}}}});
             Json done_item{{"id", active_item_id_},
                            {"type", "reasoning"},
-                           {"status", "completed"},
+                           {"status", item_status},
                            {"summary", Json::array({Json{{"type", "summary_text"},
                                                          {"text", item_reasoning_}}})}};
             send_event("response.output_item.done",
@@ -418,7 +424,7 @@ class ResponsesSseWriter final {
                               {"annotations", Json::array()}}}});
             Json done_item{{"id", active_item_id_},
                            {"type", "message"},
-                           {"status", "completed"},
+                           {"status", item_status},
                            {"role", "assistant"},
                            {"content",
                             Json::array({Json{{"type", "output_text"},
@@ -437,7 +443,7 @@ class ResponsesSseWriter final {
                             {"arguments", item_tool_.arguments}});
             Json done_item{{"id", active_item_id_},
                            {"type", "function_call"},
-                           {"status", "completed"},
+                           {"status", item_status},
                            {"call_id", item_tool_.id},
                            {"name", item_tool_.name},
                            {"arguments", item_tool_.arguments}};
@@ -600,7 +606,7 @@ void ChatService::handle_responses(const httplib::Request& req, httplib::Respons
 void ChatService::handle_count_tokens(const httplib::Request& req, httplib::Response& res) {
     if (!req.has_header("Content-Length") && !req.has_header("Transfer-Encoding")) {
         res.set_header("Connection", "close");
-        send_error(res, 411, "Content-Length required");
+        send_protocol_error(res, ApiProtocol::anthropic_messages, 411, "Content-Length required");
         return;
     }
     try {
@@ -608,7 +614,8 @@ void ChatService::handle_count_tokens(const httplib::Request& req, httplib::Resp
         try {
             body = Json::parse(req.body);
         } catch (const Json::parse_error& e) {
-            send_error(res, 400, std::string("invalid JSON body: ") + e.what());
+            send_protocol_error(res, ApiProtocol::anthropic_messages, 400,
+                                std::string("invalid JSON body: ") + e.what());
             return;
         }
         const Json chat_body = anthropic_to_chat_body(body, /*require_max_tokens=*/false);
@@ -631,7 +638,7 @@ void ChatService::handle_protocol(const httplib::Request& req, httplib::Response
                                   ApiProtocol protocol) {
     if (!req.has_header("Content-Length") && !req.has_header("Transfer-Encoding")) {
         res.set_header("Connection", "close");
-        send_error(res, 411, "Content-Length required");
+        send_protocol_error(res, protocol, 411, "Content-Length required");
         return;
     }
 
@@ -641,7 +648,7 @@ void ChatService::handle_protocol(const httplib::Request& req, httplib::Response
         try {
             body = Json::parse(req.body);
         } catch (const Json::parse_error& e) {
-            send_error(res, 400, std::string("invalid JSON body: ") + e.what());
+            send_protocol_error(res, protocol, 400, std::string("invalid JSON body: ") + e.what());
             return;
         }
         if (!body.is_object()) throw BadRequest("request body must be a JSON object");
@@ -793,7 +800,7 @@ void ChatService::complete(const httplib::Request& req, httplib::Response& res, 
                     } else if (anth_writer) {
                         anth_writer->finish(ex.parser.finish_reason(), ex.parser.num_tokens());
                     } else if (resp_writer) {
-                        resp_writer->finish(ex.parser.num_tokens());
+                        resp_writer->finish(ex.parser.finish_reason(), ex.parser.num_tokens());
                     } else {
                         transport.write(sse_frame(dump(chunk_json(
                             ex.job->id, ex.created, model_id_, Json::object(),

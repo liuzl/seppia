@@ -50,7 +50,6 @@ void convert_anthropic_user_blocks(const Json& blocks, Json& out_messages) {
         }
         const std::string* type = str_at(block, "type");
         if (type && *type == "tool_result") {
-            flush_user();
             const std::string* call_id = str_at(block, "tool_use_id");
             if (!call_id || call_id->empty()) {
                 throw BadRequest("tool_result block requires 'tool_use_id'", "messages");
@@ -265,6 +264,16 @@ Json anthropic_to_chat_body(const Json& body, bool require_max_tokens) {
 Json responses_to_chat_body(const Json& body) {
     if (!body.is_object()) throw BadRequest("request body must be a JSON object");
 
+    if (const auto prev = body.find("previous_response_id");
+        prev != body.end() && !prev->is_null()) {
+        throw BadRequest("'previous_response_id' is not supported (server is stateless)",
+                         "previous_response_id");
+    }
+    if (const auto bg = body.find("background");
+        bg != body.end() && bg->is_boolean() && bg->get<bool>()) {
+        throw BadRequest("'background' mode is not supported", "background");
+    }
+
     Json out = Json::object();
     Json messages = Json::array();
 
@@ -411,7 +420,8 @@ Json anthropic_message_json(std::string_view id, std::string_view model_id,
                             int output_tokens) {
     Json content = Json::array();
     if (!result.reasoning_content.empty()) {
-        content.push_back(Json{{"type", "thinking"}, {"thinking", result.reasoning_content}});
+        content.push_back(Json{
+            {"type", "thinking"}, {"thinking", result.reasoning_content}, {"signature", ""}});
     }
     if (!result.content.empty() || (result.reasoning_content.empty() && result.tool_calls.empty())) {
         content.push_back(Json{{"type", "text"}, {"text", result.content}});
@@ -444,7 +454,10 @@ Json anthropic_message_json(std::string_view id, std::string_view model_id,
 
 Json anthropic_error_body(int status, std::string_view message) {
     const char* kind = status == 400 ? "invalid_request_error"
+                       : status == 401 ? "authentication_error"
                        : status == 404 ? "not_found_error"
+                       : status == 413 ? "request_too_large"
+                       : status == 429 ? "rate_limit_error"
                        : status == 503 ? "overloaded_error"
                                        : "api_error";
     return Json{{"type", "error"}, {"error", {{"type", kind}, {"message", message}}}};
@@ -453,13 +466,18 @@ Json anthropic_error_body(int status, std::string_view message) {
 Json responses_object_json(std::string_view id, int64_t created, std::string_view model_id,
                            const text::Completion& result, int input_tokens,
                            int output_tokens, std::string_view status) {
+    const std::string resolved_status =
+        (status == "completed" && result.finish_reason.has_value() &&
+         *result.finish_reason == "length")
+            ? std::string("incomplete")
+            : std::string(status);
     Json output = Json::array();
-    if (status == "completed") {
+    if (resolved_status == "completed" || resolved_status == "incomplete") {
         if (!result.reasoning_content.empty()) {
             output.push_back(Json{
                 {"id", std::string("rs_") + std::string(id)},
                 {"type", "reasoning"},
-                {"status", "completed"},
+                {"status", resolved_status},
                 {"summary", Json::array({Json{{"type", "summary_text"},
                                               {"text", result.reasoning_content}}})}});
         }
@@ -468,7 +486,7 @@ Json responses_object_json(std::string_view id, int64_t created, std::string_vie
             output.push_back(Json{
                 {"id", std::string("msg_") + std::string(id)},
                 {"type", "message"},
-                {"status", "completed"},
+                {"status", resolved_status},
                 {"role", "assistant"},
                 {"content", Json::array({Json{{"type", "output_text"},
                                               {"text", result.content},
@@ -478,7 +496,7 @@ Json responses_object_json(std::string_view id, int64_t created, std::string_vie
             const text::ToolCall& tc = result.tool_calls[i];
             output.push_back(Json{{"id", std::string("fc_") + std::string(id) + "_" + std::to_string(i)},
                                   {"type", "function_call"},
-                                  {"status", "completed"},
+                                  {"status", resolved_status},
                                   {"call_id", tc.id},
                                   {"name", tc.name},
                                   {"arguments", tc.arguments}});
@@ -488,10 +506,13 @@ Json responses_object_json(std::string_view id, int64_t created, std::string_vie
     Json resp{{"id", std::string("resp_") + std::string(id)},
               {"object", "response"},
               {"created_at", created},
-              {"status", status},
+              {"status", resolved_status},
               {"model", model_id},
               {"output", std::move(output)}};
-    if (status == "completed") {
+    if (resolved_status == "incomplete") {
+        resp["incomplete_details"] = Json{{"reason", "max_output_tokens"}};
+    }
+    if (resolved_status == "completed" || resolved_status == "incomplete") {
         resp["usage"] = Json{{"input_tokens", input_tokens},
                              {"output_tokens", output_tokens},
                              {"total_tokens", input_tokens + output_tokens}};
