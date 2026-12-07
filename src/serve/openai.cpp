@@ -309,7 +309,7 @@ text::ResponseFormat parse_response_format(const Json& body, bool structured_out
 
 ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max_model_len,
                           const Sampling& defaults, const ImageOptions& image_options,
-                          bool structured_outputs) {
+                          bool structured_outputs, bool check_room) {
     if (parse_int_field(body, "n", Bound{1, "1"}, Bound{1, "1"}).value_or(1) != 1) {
         throw BadRequest("only n=1 is supported", "n");
     }
@@ -377,7 +377,7 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
     }
 
     const int64_t room = static_cast<int64_t>(max_model_len) - static_cast<int64_t>(rendered.ids.size());
-    if (room <= 0) {
+    if (check_room && room <= 0) {
         throw BadRequest("prompt has " + std::to_string(rendered.ids.size()) +
                              " tokens; the model context is " + std::to_string(max_model_len),
                          "messages");

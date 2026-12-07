@@ -889,18 +889,22 @@ void test_anthropic_messages_and_openai_responses() {
     const auto rts_res = cli.Post("/v1/responses", resp_tool_req.dump(), "application/json");
     SEPPIA_TEST_CHECK(rts_res != nullptr && rts_res->status == 200);
     SEPPIA_TEST_CHECK(rts_res->body.find("event: response.function_call_arguments.delta") != std::string::npos);
+    SEPPIA_TEST_CHECK(rts_res->body.find("\"sequence_number\":0") != std::string::npos);
     SEPPIA_TEST_CHECK(rts_res->body.find("event: response.completed") != std::string::npos);
 
-    // 6. Multi-turn Anthropic tool_result with is_error + assistant message/function_call merge
+    // 6. Multi-turn Anthropic tool_result with is_error + thinking + assistant message/function_call merge
     const Json anth_multi = serve::anthropic_to_chat_body(Json{
         {"max_tokens", 64},
         {"messages", Json::array({
                          Json{{"role", "user"}, {"content", "run ls"}},
                          Json{{"role", "assistant"},
-                              {"content", Json::array({Json{{"type", "tool_use"},
-                                                            {"id", "tu_1"},
-                                                            {"name", "bash"},
-                                                            {"input", {{"command", "ls"}}}}})}},
+                              {"content", Json::array({
+                                              Json{{"type", "thinking"}, {"thinking", "check dir"}},
+                                              Json{{"type", "tool_use"},
+                                                   {"id", "tu_1"},
+                                                   {"name", "bash"},
+                                                   {"input", {{"command", "ls"}}}},
+                                          })}},
                          Json{{"role", "user"},
                               {"content", Json::array({Json{{"type", "tool_result"},
                                                             {"tool_use_id", "tu_1"},
@@ -908,6 +912,7 @@ void test_anthropic_messages_and_openai_responses() {
                                                             {"content", "permission denied"}}})}},
                      })},
     });
+    SEPPIA_TEST_EQ(anth_multi.at("messages").at(1).at("reasoning_content").get<std::string>(), "check dir");
     SEPPIA_TEST_EQ(anth_multi.at("messages").at(2).at("role").get<std::string>(), "tool");
     SEPPIA_TEST_CHECK(anth_multi.at("messages").at(2).at("content").get<std::string>().find("[Tool Error]") !=
                       std::string::npos);
@@ -917,11 +922,19 @@ void test_anthropic_messages_and_openai_responses() {
     SEPPIA_TEST_EQ(resp_merged.at("messages").at(2).at("content").get<std::string>(), "Checking.");
     SEPPIA_TEST_EQ(resp_merged.at("messages").at(2).at("tool_calls").size(), std::size_t{1});
 
-    // 7. 400 validation on missing required fields
+    // 7. 400 validation on missing required fields, unsupported tools, and Anthropic error envelope
     const auto bad_m = cli.Post("/v1/messages", R"({"messages":[{"role":"user","content":"hi"}]})", "application/json");
     SEPPIA_TEST_CHECK(bad_m != nullptr && bad_m->status == 400);
+    const Json bad_m_json = Json::parse(bad_m->body);
+    SEPPIA_TEST_EQ(bad_m_json.at("type").get<std::string>(), "error");
+    SEPPIA_TEST_EQ(bad_m_json.at("error").at("type").get<std::string>(), "invalid_request_error");
+
     const auto bad_r = cli.Post("/v1/responses", R"({"instructions":"hi"})", "application/json");
     SEPPIA_TEST_CHECK(bad_r != nullptr && bad_r->status == 400);
+    const auto bad_tool = cli.Post("/v1/responses",
+                                   R"({"input":"hi","tools":[{"type":"web_search"}]})",
+                                   "application/json");
+    SEPPIA_TEST_CHECK(bad_tool != nullptr && bad_tool->status == 400);
 
     server.stop();
 }
