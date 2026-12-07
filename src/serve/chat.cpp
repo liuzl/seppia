@@ -234,20 +234,20 @@ class ResponsesSseWriter final {
                 close_item();
                 ++output_index_;
                 item_ = Item::reasoning;
-                const std::string item_id = "rs_" + job_id_;
+                active_item_id_ = "rs_" + job_id_ + "_" + std::to_string(output_index_);
                 transport_.write(sse_event_frame(
                     "response.output_item.added",
                     Json{{"type", "response.output_item.added"},
                          {"output_index", output_index_},
                          {"item",
-                          {{"id", item_id},
+                          {{"id", active_item_id_},
                            {"type", "reasoning"},
                            {"status", "in_progress"},
                            {"summary", Json::array()}}}}));
                 transport_.write(sse_event_frame(
                     "response.reasoning_summary_part.added",
                     Json{{"type", "response.reasoning_summary_part.added"},
-                         {"item_id", item_id},
+                         {"item_id", active_item_id_},
                          {"output_index", output_index_},
                          {"summary_index", 0},
                          {"part", {{"type", "summary_text"}, {"text", ""}}}}));
@@ -256,7 +256,7 @@ class ResponsesSseWriter final {
             transport_.write(sse_event_frame(
                 "response.reasoning_summary_text.delta",
                 Json{{"type", "response.reasoning_summary_text.delta"},
-                     {"item_id", "rs_" + job_id_},
+                     {"item_id", active_item_id_},
                      {"output_index", output_index_},
                      {"summary_index", 0},
                      {"delta", d.reasoning_content}}));
@@ -266,13 +266,13 @@ class ResponsesSseWriter final {
                 close_item();
                 ++output_index_;
                 item_ = Item::message;
-                const std::string item_id = "msg_" + job_id_;
+                active_item_id_ = "msg_" + job_id_ + "_" + std::to_string(output_index_);
                 transport_.write(sse_event_frame(
                     "response.output_item.added",
                     Json{{"type", "response.output_item.added"},
                          {"output_index", output_index_},
                          {"item",
-                          {{"id", item_id},
+                          {{"id", active_item_id_},
                            {"type", "message"},
                            {"status", "in_progress"},
                            {"role", "assistant"},
@@ -280,7 +280,7 @@ class ResponsesSseWriter final {
                 transport_.write(sse_event_frame(
                     "response.content_part.added",
                     Json{{"type", "response.content_part.added"},
-                         {"item_id", item_id},
+                         {"item_id", active_item_id_},
                          {"output_index", output_index_},
                          {"content_index", 0},
                          {"part",
@@ -290,7 +290,7 @@ class ResponsesSseWriter final {
             transport_.write(sse_event_frame(
                 "response.output_text.delta",
                 Json{{"type", "response.output_text.delta"},
-                     {"item_id", "msg_" + job_id_},
+                     {"item_id", active_item_id_},
                      {"output_index", output_index_},
                      {"content_index", 0},
                      {"delta", d.content}}));
@@ -305,13 +305,13 @@ class ResponsesSseWriter final {
                 const std::size_t idx = acc_.tool_calls.size();
                 acc_.tool_calls.push_back(text::ToolCall{
                     tc.id.value_or("call_" + std::to_string(tc.index)), tc.name.value_or(""), ""});
-                const std::string item_id = "fc_" + job_id_ + "_" + std::to_string(idx);
+                active_item_id_ = "fc_" + job_id_ + "_" + std::to_string(idx);
                 transport_.write(sse_event_frame(
                     "response.output_item.added",
                     Json{{"type", "response.output_item.added"},
                          {"output_index", output_index_},
                          {"item",
-                          {{"id", item_id},
+                          {{"id", active_item_id_},
                            {"type", "function_call"},
                            {"status", "in_progress"},
                            {"call_id", acc_.tool_calls.back().id},
@@ -320,12 +320,10 @@ class ResponsesSseWriter final {
             }
             if (!tc.arguments.empty()) {
                 acc_.tool_calls.back().arguments += tc.arguments;
-                const std::string item_id =
-                    "fc_" + job_id_ + "_" + std::to_string(acc_.tool_calls.size() - 1);
                 transport_.write(sse_event_frame(
                     "response.function_call_arguments.delta",
                     Json{{"type", "response.function_call_arguments.delta"},
-                         {"item_id", item_id},
+                         {"item_id", active_item_id_},
                          {"output_index", output_index_},
                          {"delta", tc.arguments}}));
             }
@@ -347,18 +345,17 @@ class ResponsesSseWriter final {
     void close_item() {
         if (item_ == Item::none) return;
         if (item_ == Item::reasoning) {
-            const std::string item_id = "rs_" + job_id_;
             transport_.write(sse_event_frame(
                 "response.reasoning_summary_text.done",
                 Json{{"type", "response.reasoning_summary_text.done"},
-                     {"item_id", item_id},
+                     {"item_id", active_item_id_},
                      {"output_index", output_index_},
                      {"summary_index", 0},
                      {"text", acc_.reasoning_content}}));
             transport_.write(sse_event_frame(
                 "response.reasoning_summary_part.done",
                 Json{{"type", "response.reasoning_summary_part.done"},
-                     {"item_id", item_id},
+                     {"item_id", active_item_id_},
                      {"output_index", output_index_},
                      {"summary_index", 0},
                      {"part", {{"type", "summary_text"}, {"text", acc_.reasoning_content}}}}));
@@ -367,24 +364,23 @@ class ResponsesSseWriter final {
                 Json{{"type", "response.output_item.done"},
                      {"output_index", output_index_},
                      {"item",
-                      {{"id", item_id},
+                      {{"id", active_item_id_},
                        {"type", "reasoning"},
                        {"status", "completed"},
                        {"summary", Json::array({Json{{"type", "summary_text"},
                                                      {"text", acc_.reasoning_content}}})}}}}));
         } else if (item_ == Item::message) {
-            const std::string item_id = "msg_" + job_id_;
             transport_.write(sse_event_frame(
                 "response.output_text.done",
                 Json{{"type", "response.output_text.done"},
-                     {"item_id", item_id},
+                     {"item_id", active_item_id_},
                      {"output_index", output_index_},
                      {"content_index", 0},
                      {"text", acc_.content}}));
             transport_.write(sse_event_frame(
                 "response.content_part.done",
                 Json{{"type", "response.content_part.done"},
-                     {"item_id", item_id},
+                     {"item_id", active_item_id_},
                      {"output_index", output_index_},
                      {"content_index", 0},
                      {"part",
@@ -396,7 +392,7 @@ class ResponsesSseWriter final {
                 Json{{"type", "response.output_item.done"},
                      {"output_index", output_index_},
                      {"item",
-                      {{"id", item_id},
+                      {{"id", active_item_id_},
                        {"type", "message"},
                        {"status", "completed"},
                        {"role", "assistant"},
@@ -406,12 +402,10 @@ class ResponsesSseWriter final {
                                           {"annotations", Json::array()}}})}}}}));
         } else if (item_ == Item::function_call) {
             const text::ToolCall& tc = acc_.tool_calls.back();
-            const std::string item_id =
-                "fc_" + job_id_ + "_" + std::to_string(acc_.tool_calls.size() - 1);
             transport_.write(sse_event_frame(
                 "response.function_call_arguments.done",
                 Json{{"type", "response.function_call_arguments.done"},
-                     {"item_id", item_id},
+                     {"item_id", active_item_id_},
                      {"output_index", output_index_},
                      {"arguments", tc.arguments}}));
             transport_.write(sse_event_frame(
@@ -419,7 +413,7 @@ class ResponsesSseWriter final {
                 Json{{"type", "response.output_item.done"},
                      {"output_index", output_index_},
                      {"item",
-                      {{"id", item_id},
+                      {{"id", active_item_id_},
                        {"type", "function_call"},
                        {"status", "completed"},
                        {"call_id", tc.id},
@@ -436,6 +430,7 @@ class ResponsesSseWriter final {
     int input_tokens_ = 0;
     text::Completion acc_;
     Item item_ = Item::none;
+    std::string active_item_id_;
     int output_index_ = -1;
     int active_tool_index_ = -1;
 };
@@ -753,8 +748,20 @@ void ChatService::complete(const httplib::Request& req, httplib::Response& res, 
                 log_completion(ex);
                 try {
                     if (ex.failure.has_value()) {
-                        transport.write(sse_frame(dump(error_body(500, *ex.failure))));
-                        if (ex.protocol == ApiProtocol::chat_completions) {
+                        if (ex.protocol == ApiProtocol::anthropic_messages) {
+                            transport.write(sse_event_frame(
+                                "error", Json{{"type", "error"},
+                                              {"error",
+                                               {{"type", "api_error"}, {"message", *ex.failure}}}}));
+                        } else if (ex.protocol == ApiProtocol::openai_responses) {
+                            const Json failed = responses_object_json(
+                                ex.job->id, ex.created, model_id_, {}, input_tokens,
+                                ex.parser.num_tokens(), "failed");
+                            transport.write(sse_event_frame(
+                                "response.failed",
+                                Json{{"type", "response.failed"}, {"response", failed}}));
+                        } else {
+                            transport.write(sse_frame(dump(error_body(500, *ex.failure))));
                             transport.write(sse_frame("[DONE]"));
                         }
                     } else if (anth_writer) {

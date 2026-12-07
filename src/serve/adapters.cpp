@@ -56,10 +56,14 @@ Json convert_anthropic_user_blocks(const Json& blocks, Json& out_messages) {
                 throw BadRequest("tool_result block requires 'tool_use_id'", "messages");
             }
             const auto content_it = block.find("content");
-            const std::string text =
+            std::string text =
                 content_it == block.end() ? std::string{} : flatten_text_blocks(*content_it);
+            if (const auto err_it = block.find("is_error");
+                err_it != block.end() && err_it->is_boolean() && err_it->get<bool>()) {
+                text = "[Tool Error]\n" + text;
+            }
             out_messages.push_back(
-                Json{{"role", "tool"}, {"tool_call_id", *call_id}, {"content", text}});
+                Json{{"role", "tool"}, {"tool_call_id", *call_id}, {"content", std::move(text)}});
         } else if (type && *type == "image") {
             user_parts.push_back(block);
         } else if (type && *type == "text") {
@@ -125,9 +129,34 @@ Json convert_responses_content(const Json& content) {
 
 void flush_pending_assistant(Json& pending_calls, Json& out_messages) {
     if (pending_calls.empty()) return;
-    out_messages.push_back(
-        Json{{"role", "assistant"}, {"content", ""}, {"tool_calls", std::move(pending_calls)}});
+    if (!out_messages.empty() && out_messages.back().is_object() &&
+        str_at(out_messages.back(), "role") != nullptr &&
+        *str_at(out_messages.back(), "role") == "assistant") {
+        Json& prev = out_messages.back();
+        if (!prev.contains("tool_calls") || !prev["tool_calls"].is_array()) {
+            prev["tool_calls"] = Json::array();
+        }
+        for (Json& tc : pending_calls) prev["tool_calls"].push_back(std::move(tc));
+    } else {
+        out_messages.push_back(
+            Json{{"role", "assistant"}, {"content", ""}, {"tool_calls", std::move(pending_calls)}});
+    }
     pending_calls = Json::array();
+}
+
+Json make_function_tool(const Json& src, const char* schema_key, const char* err_ctx) {
+    const std::string* name = str_at(src, "name");
+    if (!name) throw BadRequest("tool is missing 'name'", err_ctx);
+    Json fn{{"name", *name}};
+    if (const std::string* desc = str_at(src, "description")) fn["description"] = *desc;
+    if (const auto schema = src.find(schema_key); schema != src.end() && !schema->is_null()) {
+        fn["parameters"] = *schema;
+    }
+    return Json{{"type", "function"}, {"function", std::move(fn)}};
+}
+
+Json make_named_tool_choice(const std::string& name) {
+    return Json{{"type", "function"}, {"function", {{"name", name}}}};
 }
 
 }  // namespace
@@ -186,14 +215,7 @@ Json anthropic_to_chat_body(const Json& body, bool require_max_tokens) {
                 mapped.push_back(t);
                 continue;
             }
-            const std::string* name = str_at(t, "name");
-            if (!name) throw BadRequest("tool is missing 'name'", "tools");
-            Json fn{{"name", *name}};
-            if (const std::string* desc = str_at(t, "description")) fn["description"] = *desc;
-            if (const auto schema = t.find("input_schema"); schema != t.end()) {
-                fn["parameters"] = *schema;
-            }
-            mapped.push_back(Json{{"type", "function"}, {"function", std::move(fn)}});
+            mapped.push_back(make_function_tool(t, "input_schema", "tools"));
         }
         out["tools"] = std::move(mapped);
     }
@@ -208,7 +230,7 @@ Json anthropic_to_chat_body(const Json& body, bool require_max_tokens) {
             else if (type && *type == "none") out["tool_choice"] = "none";
             else if (type && *type == "tool") {
                 if (const std::string* name = str_at(*tc, "name")) {
-                    out["tool_choice"] = Json{{"type", "function"}, {"function", {{"name", *name}}}};
+                    out["tool_choice"] = make_named_tool_choice(*name);
                 }
             }
         }
@@ -316,14 +338,7 @@ Json responses_to_chat_body(const Json& body) {
                 mapped.push_back(t);
                 continue;
             }
-            const std::string* name = str_at(t, "name");
-            if (!name) throw BadRequest("function tool is missing 'name'", "tools");
-            Json fn{{"name", *name}};
-            if (const std::string* desc = str_at(t, "description")) fn["description"] = *desc;
-            if (const auto params = t.find("parameters"); params != t.end()) {
-                fn["parameters"] = *params;
-            }
-            mapped.push_back(Json{{"type", "function"}, {"function", std::move(fn)}});
+            mapped.push_back(make_function_tool(t, "parameters", "tools"));
         }
         if (!mapped.empty()) out["tools"] = std::move(mapped);
     }
@@ -335,7 +350,7 @@ Json responses_to_chat_body(const Json& body) {
             const std::string* type = str_at(*tc, "type");
             if (type && *type == "function") {
                 if (const std::string* name = str_at(*tc, "name")) {
-                    out["tool_choice"] = Json{{"type", "function"}, {"function", {{"name", *name}}}};
+                    out["tool_choice"] = make_named_tool_choice(*name);
                 }
             }
         }
@@ -394,6 +409,7 @@ Json anthropic_message_json(std::string_view id, std::string_view model_id,
         if (!tc.arguments.empty()) {
             try {
                 parsed_input = Json::parse(tc.arguments);
+                if (!parsed_input.is_object()) parsed_input = Json{{"raw", std::move(parsed_input)}};
             } catch (...) {
                 parsed_input = Json{{"raw", tc.arguments}};
             }
