@@ -1,4 +1,5 @@
 #include "serve/chat.h"
+#include "serve/adapters.h"
 
 #include "core/host/log.h"
 
@@ -81,20 +82,362 @@ double elapsed_s(Clock::duration d) { return std::chrono::duration<double>(d).co
 
 struct Exchange {
     Exchange(std::shared_ptr<Job> job_in, text::StreamParser parser_in, bool stream_in,
-             bool include_usage_in)
+             bool include_usage_in, ApiProtocol protocol_in)
         : job(std::move(job_in)),
           parser(std::move(parser_in)),
           stream(stream_in),
           include_usage(include_usage_in),
+          protocol(protocol_in),
           created(static_cast<int64_t>(std::time(nullptr))) {}
 
     std::shared_ptr<Job> job;
     text::StreamParser parser;
     bool stream = false;
     bool include_usage = false;
+    ApiProtocol protocol = ApiProtocol::chat_completions;
     int64_t created = 0;
     std::optional<std::string> failure;
     std::optional<Clock::time_point> first_token_at;
+};
+
+class AnthropicSseWriter final {
+  public:
+    AnthropicSseWriter(SseTransport& transport, std::string_view job_id, std::string_view model_id,
+                       int input_tokens)
+        : transport_(transport), job_id_(job_id), model_id_(model_id), input_tokens_(input_tokens) {
+        transport_.write(sse_event_frame(
+            "message_start",
+            Json{{"type", "message_start"},
+                 {"message",
+                  {{"id", std::string("msg_") + job_id_},
+                   {"type", "message"},
+                   {"role", "assistant"},
+                   {"content", Json::array()},
+                   {"model", model_id_},
+                   {"stop_reason", nullptr},
+                   {"stop_sequence", nullptr},
+                   {"usage", {{"input_tokens", input_tokens_}, {"output_tokens", 0}}}}}}));
+    }
+
+    void emit(const text::Delta& d) {
+        if (!d.reasoning_content.empty()) {
+            if (block_ != Block::thinking) {
+                close_block();
+                ++block_index_;
+                block_ = Block::thinking;
+                transport_.write(sse_event_frame(
+                    "content_block_start",
+                    Json{{"type", "content_block_start"},
+                         {"index", block_index_},
+                         {"content_block", {{"type", "thinking"}, {"thinking", ""}}}}));
+            }
+            transport_.write(sse_event_frame(
+                "content_block_delta",
+                Json{{"type", "content_block_delta"},
+                     {"index", block_index_},
+                     {"delta", {{"type", "thinking_delta"}, {"thinking", d.reasoning_content}}}}));
+        }
+        if (!d.content.empty()) {
+            if (block_ != Block::text) {
+                close_block();
+                ++block_index_;
+                block_ = Block::text;
+                transport_.write(sse_event_frame(
+                    "content_block_start",
+                    Json{{"type", "content_block_start"},
+                         {"index", block_index_},
+                         {"content_block", {{"type", "text"}, {"text", ""}}}}));
+            }
+            transport_.write(sse_event_frame(
+                "content_block_delta",
+                Json{{"type", "content_block_delta"},
+                     {"index", block_index_},
+                     {"delta", {{"type", "text_delta"}, {"text", d.content}}}}));
+        }
+        if (d.tool_call.has_value()) {
+            const text::ToolCallDelta& tc = *d.tool_call;
+            if (block_ != Block::tool || tc.index != active_tool_index_) {
+                close_block();
+                ++block_index_;
+                block_ = Block::tool;
+                active_tool_index_ = tc.index;
+                transport_.write(sse_event_frame(
+                    "content_block_start",
+                    Json{{"type", "content_block_start"},
+                         {"index", block_index_},
+                         {"content_block",
+                          {{"type", "tool_use"},
+                           {"id", tc.id.value_or("call_" + std::to_string(tc.index))},
+                           {"name", tc.name.value_or("")},
+                           {"input", Json::object()}}}}));
+            }
+            if (!tc.arguments.empty()) {
+                transport_.write(sse_event_frame(
+                    "content_block_delta",
+                    Json{{"type", "content_block_delta"},
+                         {"index", block_index_},
+                         {"delta", {{"type", "input_json_delta"}, {"partial_json", tc.arguments}}}}));
+            }
+        }
+    }
+
+    void finish(const std::optional<std::string>& finish_reason, int output_tokens) {
+        close_block();
+        transport_.write(sse_event_frame(
+            "message_delta",
+            Json{{"type", "message_delta"},
+                 {"delta",
+                  {{"stop_reason", anthropic_stop_reason(finish_reason)}, {"stop_sequence", nullptr}}},
+                 {"usage", {{"output_tokens", output_tokens}}}}));
+        transport_.write(sse_event_frame("message_stop", Json{{"type", "message_stop"}}));
+    }
+
+  private:
+    enum class Block { none, thinking, text, tool };
+
+    void close_block() {
+        if (block_ == Block::none) return;
+        transport_.write(sse_event_frame(
+            "content_block_stop", Json{{"type", "content_block_stop"}, {"index", block_index_}}));
+        block_ = Block::none;
+    }
+
+    SseTransport& transport_;
+    std::string job_id_;
+    std::string model_id_;
+    int input_tokens_ = 0;
+    Block block_ = Block::none;
+    int block_index_ = -1;
+    int active_tool_index_ = -1;
+};
+
+class ResponsesSseWriter final {
+  public:
+    ResponsesSseWriter(SseTransport& transport, std::string_view job_id, int64_t created,
+                       std::string_view model_id, int input_tokens)
+        : transport_(transport),
+          job_id_(job_id),
+          created_(created),
+          model_id_(model_id),
+          input_tokens_(input_tokens) {
+        const Json initial = responses_object_json(job_id_, created_, model_id_, {}, input_tokens_,
+                                                   0, "in_progress");
+        transport_.write(sse_event_frame("response.created",
+                                         Json{{"type", "response.created"}, {"response", initial}}));
+        transport_.write(sse_event_frame(
+            "response.in_progress", Json{{"type", "response.in_progress"}, {"response", initial}}));
+    }
+
+    void emit(const text::Delta& d) {
+        if (!d.reasoning_content.empty()) {
+            if (item_ != Item::reasoning) {
+                close_item();
+                ++output_index_;
+                item_ = Item::reasoning;
+                const std::string item_id = "rs_" + job_id_;
+                transport_.write(sse_event_frame(
+                    "response.output_item.added",
+                    Json{{"type", "response.output_item.added"},
+                         {"output_index", output_index_},
+                         {"item",
+                          {{"id", item_id},
+                           {"type", "reasoning"},
+                           {"status", "in_progress"},
+                           {"summary", Json::array()}}}}));
+                transport_.write(sse_event_frame(
+                    "response.reasoning_summary_part.added",
+                    Json{{"type", "response.reasoning_summary_part.added"},
+                         {"item_id", item_id},
+                         {"output_index", output_index_},
+                         {"summary_index", 0},
+                         {"part", {{"type", "summary_text"}, {"text", ""}}}}));
+            }
+            acc_.reasoning_content += d.reasoning_content;
+            transport_.write(sse_event_frame(
+                "response.reasoning_summary_text.delta",
+                Json{{"type", "response.reasoning_summary_text.delta"},
+                     {"item_id", "rs_" + job_id_},
+                     {"output_index", output_index_},
+                     {"summary_index", 0},
+                     {"delta", d.reasoning_content}}));
+        }
+        if (!d.content.empty()) {
+            if (item_ != Item::message) {
+                close_item();
+                ++output_index_;
+                item_ = Item::message;
+                const std::string item_id = "msg_" + job_id_;
+                transport_.write(sse_event_frame(
+                    "response.output_item.added",
+                    Json{{"type", "response.output_item.added"},
+                         {"output_index", output_index_},
+                         {"item",
+                          {{"id", item_id},
+                           {"type", "message"},
+                           {"status", "in_progress"},
+                           {"role", "assistant"},
+                           {"content", Json::array()}}}}));
+                transport_.write(sse_event_frame(
+                    "response.content_part.added",
+                    Json{{"type", "response.content_part.added"},
+                         {"item_id", item_id},
+                         {"output_index", output_index_},
+                         {"content_index", 0},
+                         {"part",
+                          {{"type", "output_text"}, {"text", ""}, {"annotations", Json::array()}}}}));
+            }
+            acc_.content += d.content;
+            transport_.write(sse_event_frame(
+                "response.output_text.delta",
+                Json{{"type", "response.output_text.delta"},
+                     {"item_id", "msg_" + job_id_},
+                     {"output_index", output_index_},
+                     {"content_index", 0},
+                     {"delta", d.content}}));
+        }
+        if (d.tool_call.has_value()) {
+            const text::ToolCallDelta& tc = *d.tool_call;
+            if (item_ != Item::function_call || tc.index != active_tool_index_) {
+                close_item();
+                ++output_index_;
+                item_ = Item::function_call;
+                active_tool_index_ = tc.index;
+                const std::size_t idx = acc_.tool_calls.size();
+                acc_.tool_calls.push_back(text::ToolCall{
+                    tc.id.value_or("call_" + std::to_string(tc.index)), tc.name.value_or(""), ""});
+                const std::string item_id = "fc_" + job_id_ + "_" + std::to_string(idx);
+                transport_.write(sse_event_frame(
+                    "response.output_item.added",
+                    Json{{"type", "response.output_item.added"},
+                         {"output_index", output_index_},
+                         {"item",
+                          {{"id", item_id},
+                           {"type", "function_call"},
+                           {"status", "in_progress"},
+                           {"call_id", acc_.tool_calls.back().id},
+                           {"name", acc_.tool_calls.back().name},
+                           {"arguments", ""}}}}));
+            }
+            if (!tc.arguments.empty()) {
+                acc_.tool_calls.back().arguments += tc.arguments;
+                const std::string item_id =
+                    "fc_" + job_id_ + "_" + std::to_string(acc_.tool_calls.size() - 1);
+                transport_.write(sse_event_frame(
+                    "response.function_call_arguments.delta",
+                    Json{{"type", "response.function_call_arguments.delta"},
+                         {"item_id", item_id},
+                         {"output_index", output_index_},
+                         {"delta", tc.arguments}}));
+            }
+        }
+    }
+
+    void finish(const std::optional<std::string>& finish_reason, int output_tokens) {
+        close_item();
+        acc_.finish_reason = finish_reason;
+        const Json completed = responses_object_json(job_id_, created_, model_id_, acc_,
+                                                     input_tokens_, output_tokens, "completed");
+        transport_.write(sse_event_frame(
+            "response.completed", Json{{"type", "response.completed"}, {"response", completed}}));
+    }
+
+  private:
+    enum class Item { none, reasoning, message, function_call };
+
+    void close_item() {
+        if (item_ == Item::none) return;
+        if (item_ == Item::reasoning) {
+            const std::string item_id = "rs_" + job_id_;
+            transport_.write(sse_event_frame(
+                "response.reasoning_summary_text.done",
+                Json{{"type", "response.reasoning_summary_text.done"},
+                     {"item_id", item_id},
+                     {"output_index", output_index_},
+                     {"summary_index", 0},
+                     {"text", acc_.reasoning_content}}));
+            transport_.write(sse_event_frame(
+                "response.reasoning_summary_part.done",
+                Json{{"type", "response.reasoning_summary_part.done"},
+                     {"item_id", item_id},
+                     {"output_index", output_index_},
+                     {"summary_index", 0},
+                     {"part", {{"type", "summary_text"}, {"text", acc_.reasoning_content}}}}));
+            transport_.write(sse_event_frame(
+                "response.output_item.done",
+                Json{{"type", "response.output_item.done"},
+                     {"output_index", output_index_},
+                     {"item",
+                      {{"id", item_id},
+                       {"type", "reasoning"},
+                       {"status", "completed"},
+                       {"summary", Json::array({Json{{"type", "summary_text"},
+                                                     {"text", acc_.reasoning_content}}})}}}}));
+        } else if (item_ == Item::message) {
+            const std::string item_id = "msg_" + job_id_;
+            transport_.write(sse_event_frame(
+                "response.output_text.done",
+                Json{{"type", "response.output_text.done"},
+                     {"item_id", item_id},
+                     {"output_index", output_index_},
+                     {"content_index", 0},
+                     {"text", acc_.content}}));
+            transport_.write(sse_event_frame(
+                "response.content_part.done",
+                Json{{"type", "response.content_part.done"},
+                     {"item_id", item_id},
+                     {"output_index", output_index_},
+                     {"content_index", 0},
+                     {"part",
+                      {{"type", "output_text"},
+                       {"text", acc_.content},
+                       {"annotations", Json::array()}}}}));
+            transport_.write(sse_event_frame(
+                "response.output_item.done",
+                Json{{"type", "response.output_item.done"},
+                     {"output_index", output_index_},
+                     {"item",
+                      {{"id", item_id},
+                       {"type", "message"},
+                       {"status", "completed"},
+                       {"role", "assistant"},
+                       {"content",
+                        Json::array({Json{{"type", "output_text"},
+                                          {"text", acc_.content},
+                                          {"annotations", Json::array()}}})}}}}));
+        } else if (item_ == Item::function_call) {
+            const text::ToolCall& tc = acc_.tool_calls.back();
+            const std::string item_id =
+                "fc_" + job_id_ + "_" + std::to_string(acc_.tool_calls.size() - 1);
+            transport_.write(sse_event_frame(
+                "response.function_call_arguments.done",
+                Json{{"type", "response.function_call_arguments.done"},
+                     {"item_id", item_id},
+                     {"output_index", output_index_},
+                     {"arguments", tc.arguments}}));
+            transport_.write(sse_event_frame(
+                "response.output_item.done",
+                Json{{"type", "response.output_item.done"},
+                     {"output_index", output_index_},
+                     {"item",
+                      {{"id", item_id},
+                       {"type", "function_call"},
+                       {"status", "completed"},
+                       {"call_id", tc.id},
+                       {"name", tc.name},
+                       {"arguments", tc.arguments}}}}));
+        }
+        item_ = Item::none;
+    }
+
+    SseTransport& transport_;
+    std::string job_id_;
+    int64_t created_ = 0;
+    std::string model_id_;
+    int input_tokens_ = 0;
+    text::Completion acc_;
+    Item item_ = Item::none;
+    int output_index_ = -1;
+    int active_tool_index_ = -1;
 };
 
 struct StreamState {
@@ -217,6 +560,47 @@ Json ChatService::live_stats_json() const {
 }
 
 void ChatService::handle_completions(const httplib::Request& req, httplib::Response& res) {
+    handle_protocol(req, res, ApiProtocol::chat_completions);
+}
+
+void ChatService::handle_messages(const httplib::Request& req, httplib::Response& res) {
+    handle_protocol(req, res, ApiProtocol::anthropic_messages);
+}
+
+void ChatService::handle_responses(const httplib::Request& req, httplib::Response& res) {
+    handle_protocol(req, res, ApiProtocol::openai_responses);
+}
+
+void ChatService::handle_count_tokens(const httplib::Request& req, httplib::Response& res) {
+    if (!req.has_header("Content-Length") && !req.has_header("Transfer-Encoding")) {
+        res.set_header("Connection", "close");
+        send_error(res, 411, "Content-Length required");
+        return;
+    }
+    try {
+        Json body;
+        try {
+            body = Json::parse(req.body);
+        } catch (const Json::parse_error& e) {
+            send_error(res, 400, std::string("invalid JSON body: ") + e.what());
+            return;
+        }
+        const Json chat_body = anthropic_to_chat_body(body, /*require_max_tokens=*/false);
+        const ChatRequest parsed = parse_request(chat_body, fmt_, max_model_len_, sampling_defaults_,
+                                                 image_options_, structured_outputs_);
+        send_json(res, 200, Json{{"input_tokens", static_cast<int>(parsed.prompt_ids.size())}});
+    } catch (const BadRequest& e) {
+        send_error(res, e.status, e.what(), e.param);
+    } catch (const text::ChatError& e) {
+        send_error(res, 400, e.what(), e.param);
+    } catch (const std::exception& e) {
+        log::error(std::string("count_tokens error: ") + e.what());
+        send_error(res, 500, std::string("internal error: ") + e.what());
+    }
+}
+
+void ChatService::handle_protocol(const httplib::Request& req, httplib::Response& res,
+                                  ApiProtocol protocol) {
     if (!req.has_header("Content-Length") && !req.has_header("Transfer-Encoding")) {
         res.set_header("Connection", "close");
         send_error(res, 411, "Content-Length required");
@@ -233,7 +617,11 @@ void ChatService::handle_completions(const httplib::Request& req, httplib::Respo
             return;
         }
         if (!body.is_object()) throw BadRequest("request body must be a JSON object");
-        parsed = parse_request(body, fmt_, max_model_len_, sampling_defaults_, image_options_,
+        const Json chat_body =
+            protocol == ApiProtocol::anthropic_messages ? anthropic_to_chat_body(body)
+            : protocol == ApiProtocol::openai_responses ? responses_to_chat_body(body)
+                                                        : body;
+        parsed = parse_request(chat_body, fmt_, max_model_len_, sampling_defaults_, image_options_,
                                structured_outputs_);
         if (parsed.response_format.is_constrained()) {
             parsed.sampling.constraint =
@@ -255,14 +643,15 @@ void ChatService::handle_completions(const httplib::Request& req, httplib::Respo
     }
 
     try {
-        complete(req, res, std::move(parsed));
+        complete(req, res, std::move(parsed), protocol);
     } catch (const std::exception& e) {
         log::error(std::string("completions error: ") + e.what());
         send_error(res, 500, std::string("internal error: ") + e.what());
     }
 }
 
-void ChatService::complete(const httplib::Request& req, httplib::Response& res, ChatRequest request) {
+void ChatService::complete(const httplib::Request& req, httplib::Response& res, ChatRequest request,
+                           ApiProtocol protocol) {
     auto job = std::make_shared<Job>(std::move(request.prompt_ids), request.max_new_tokens,
                                      request.sampling, std::move(request.images));
     if (!scheduler_.submit(job)) {
@@ -277,7 +666,7 @@ void ChatService::complete(const httplib::Request& req, httplib::Response& res, 
     stream_opts.tools = std::move(request.tools);
     text::StreamParser parser = fmt_.parser(request.prefill_ids, std::move(stream_opts));
     auto x = std::make_shared<Exchange>(std::move(job), std::move(parser), request.stream,
-                                        request.include_usage);
+                                        request.include_usage, protocol);
 
     if (!x->stream) {
         try {
@@ -295,9 +684,21 @@ void ChatService::complete(const httplib::Request& req, httplib::Response& res, 
             return;
         }
         const text::Completion result = x->parser.result();
-        send_json(res, 200,
-                  completion_json(x->job->id, x->created, model_id_, result,
-                                  static_cast<int>(x->job->prompt_ids.size()), x->parser.num_tokens()));
+        const int input_tokens = static_cast<int>(x->job->prompt_ids.size());
+        const int output_tokens = x->parser.num_tokens();
+        if (x->protocol == ApiProtocol::anthropic_messages) {
+            send_json(res, 200,
+                      anthropic_message_json(x->job->id, model_id_, result, input_tokens,
+                                             output_tokens));
+        } else if (x->protocol == ApiProtocol::openai_responses) {
+            send_json(res, 200,
+                      responses_object_json(x->job->id, x->created, model_id_, result,
+                                            input_tokens, output_tokens));
+        } else {
+            send_json(res, 200,
+                      completion_json(x->job->id, x->created, model_id_, result, input_tokens,
+                                      output_tokens));
+        }
         return;
     }
 
@@ -313,16 +714,35 @@ void ChatService::complete(const httplib::Request& req, httplib::Response& res, 
                 }
                 Exchange& ex = *state->x;
                 SseTransport transport(sink, state->cancelled);
+                const int input_tokens = static_cast<int>(ex.job->prompt_ids.size());
+                std::unique_ptr<AnthropicSseWriter> anth_writer;
+                std::unique_ptr<ResponsesSseWriter> resp_writer;
                 try {
-                    transport.write(sse_frame(dump(chunk_json(
-                        ex.job->id, ex.created, model_id_, Json{{"role", "assistant"}, {"content", ""}},
-                        std::nullopt, ex.include_usage))));
+                    if (ex.protocol == ApiProtocol::anthropic_messages) {
+                        anth_writer = std::make_unique<AnthropicSseWriter>(
+                            transport, ex.job->id, model_id_, input_tokens);
+                    } else if (ex.protocol == ApiProtocol::openai_responses) {
+                        resp_writer = std::make_unique<ResponsesSseWriter>(
+                            transport, ex.job->id, ex.created, model_id_, input_tokens);
+                    } else {
+                        transport.write(sse_frame(dump(chunk_json(
+                            ex.job->id, ex.created, model_id_,
+                            Json{{"role", "assistant"}, {"content", ""}}, std::nullopt,
+                            ex.include_usage))));
+                    }
                     pump(ex, [&] { return transport.poll(); },
                          [&](std::vector<text::Delta>& deltas) {
                              for (const text::Delta& d : text::merge_deltas(deltas)) {
-                                 transport.write(sse_frame(dump(chunk_json(
-                                     ex.job->id, ex.created, model_id_, delta_json(d), std::nullopt,
-                                     ex.include_usage, ex.parser.num_tokens()))));
+                                 if (anth_writer) {
+                                     anth_writer->emit(d);
+                                 } else if (resp_writer) {
+                                     resp_writer->emit(d);
+                                 } else {
+                                     transport.write(sse_frame(dump(chunk_json(
+                                         ex.job->id, ex.created, model_id_, delta_json(d),
+                                         std::nullopt, ex.include_usage,
+                                         ex.parser.num_tokens()))));
+                                 }
                              }
                          });
                 } catch (const ClientDisconnected&) {
@@ -334,17 +754,25 @@ void ChatService::complete(const httplib::Request& req, httplib::Response& res, 
                 try {
                     if (ex.failure.has_value()) {
                         transport.write(sse_frame(dump(error_body(500, *ex.failure))));
+                        if (ex.protocol == ApiProtocol::chat_completions) {
+                            transport.write(sse_frame("[DONE]"));
+                        }
+                    } else if (anth_writer) {
+                        anth_writer->finish(ex.parser.finish_reason(), ex.parser.num_tokens());
+                    } else if (resp_writer) {
+                        resp_writer->finish(ex.parser.finish_reason(), ex.parser.num_tokens());
                     } else {
                         transport.write(sse_frame(dump(chunk_json(
-                            ex.job->id, ex.created, model_id_, Json::object(), ex.parser.finish_reason(),
-                            ex.include_usage, ex.parser.num_tokens()))));
+                            ex.job->id, ex.created, model_id_, Json::object(),
+                            ex.parser.finish_reason(), ex.include_usage,
+                            ex.parser.num_tokens()))));
                         if (ex.include_usage) {
                             transport.write(sse_frame(dump(usage_chunk_json(
-                                ex.job->id, ex.created, model_id_,
-                                static_cast<int>(ex.job->prompt_ids.size()), ex.parser.num_tokens()))));
+                                ex.job->id, ex.created, model_id_, input_tokens,
+                                ex.parser.num_tokens()))));
                         }
+                        transport.write(sse_frame("[DONE]"));
                     }
-                    transport.write(sse_frame("[DONE]"));
                 } catch (const ClientDisconnected&) {
                     return false;
                 }

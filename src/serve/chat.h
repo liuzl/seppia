@@ -16,6 +16,12 @@ struct Response;
 
 namespace seppia::serve {
 
+enum class ApiProtocol {
+    chat_completions,
+    anthropic_messages,
+    openai_responses,
+};
+
 struct ServerOptions {
     int max_queue = 4;
     int max_model_len = 0;
@@ -41,10 +47,16 @@ class ChatService {
     Json live_stats_json() const;
 
     void handle_completions(const httplib::Request& req, httplib::Response& res);
+    void handle_messages(const httplib::Request& req, httplib::Response& res);
+    void handle_count_tokens(const httplib::Request& req, httplib::Response& res);
+    void handle_responses(const httplib::Request& req, httplib::Response& res);
     void close();
 
   private:
-    void complete(const httplib::Request& req, httplib::Response& res, ChatRequest request);
+    void handle_protocol(const httplib::Request& req, httplib::Response& res,
+                         ApiProtocol protocol);
+    void complete(const httplib::Request& req, httplib::Response& res, ChatRequest request,
+                  ApiProtocol protocol);
 
     Engine& engine_;
     const text::ChatFormat& fmt_;
