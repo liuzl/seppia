@@ -71,6 +71,16 @@ void send_error(httplib::Response& res, int status, std::string_view message,
     send_json(res, status, error_body(status, message, param));
 }
 
+void send_protocol_error(httplib::Response& res, ApiProtocol protocol, int status,
+                         std::string_view message,
+                         const std::optional<std::string>& param = std::nullopt) {
+    if (protocol == ApiProtocol::anthropic_messages) {
+        send_json(res, status, anthropic_error_body(status, message));
+    } else {
+        send_error(res, status, message, param);
+    }
+}
+
 std::string sse_frame(std::string_view payload) {
     std::string out;
     out.reserve(payload.size() + 8);
@@ -222,10 +232,9 @@ class ResponsesSseWriter final {
           input_tokens_(input_tokens) {
         const Json initial = responses_object_json(job_id_, created_, model_id_, {}, input_tokens_,
                                                    0, "in_progress");
-        transport_.write(sse_event_frame("response.created",
-                                         Json{{"type", "response.created"}, {"response", initial}}));
-        transport_.write(sse_event_frame(
-            "response.in_progress", Json{{"type", "response.in_progress"}, {"response", initial}}));
+        send_event("response.created", Json{{"type", "response.created"}, {"response", initial}});
+        send_event("response.in_progress",
+                   Json{{"type", "response.in_progress"}, {"response", initial}});
     }
 
     void emit(const text::Delta& d) {
@@ -234,66 +243,62 @@ class ResponsesSseWriter final {
                 close_item();
                 ++output_index_;
                 item_ = Item::reasoning;
+                item_reasoning_.clear();
                 active_item_id_ = "rs_" + job_id_ + "_" + std::to_string(output_index_);
-                transport_.write(sse_event_frame(
-                    "response.output_item.added",
-                    Json{{"type", "response.output_item.added"},
-                         {"output_index", output_index_},
-                         {"item",
-                          {{"id", active_item_id_},
-                           {"type", "reasoning"},
-                           {"status", "in_progress"},
-                           {"summary", Json::array()}}}}));
-                transport_.write(sse_event_frame(
-                    "response.reasoning_summary_part.added",
-                    Json{{"type", "response.reasoning_summary_part.added"},
-                         {"item_id", active_item_id_},
-                         {"output_index", output_index_},
-                         {"summary_index", 0},
-                         {"part", {{"type", "summary_text"}, {"text", ""}}}}));
+                send_event("response.output_item.added",
+                           Json{{"type", "response.output_item.added"},
+                                {"output_index", output_index_},
+                                {"item",
+                                 {{"id", active_item_id_},
+                                  {"type", "reasoning"},
+                                  {"status", "in_progress"},
+                                  {"summary", Json::array()}}}});
+                send_event("response.reasoning_summary_part.added",
+                           Json{{"type", "response.reasoning_summary_part.added"},
+                                {"item_id", active_item_id_},
+                                {"output_index", output_index_},
+                                {"summary_index", 0},
+                                {"part", {{"type", "summary_text"}, {"text", ""}}}});
             }
-            acc_.reasoning_content += d.reasoning_content;
-            transport_.write(sse_event_frame(
-                "response.reasoning_summary_text.delta",
-                Json{{"type", "response.reasoning_summary_text.delta"},
-                     {"item_id", active_item_id_},
-                     {"output_index", output_index_},
-                     {"summary_index", 0},
-                     {"delta", d.reasoning_content}}));
+            item_reasoning_ += d.reasoning_content;
+            send_event("response.reasoning_summary_text.delta",
+                       Json{{"type", "response.reasoning_summary_text.delta"},
+                            {"item_id", active_item_id_},
+                            {"output_index", output_index_},
+                            {"summary_index", 0},
+                            {"delta", d.reasoning_content}});
         }
         if (!d.content.empty()) {
             if (item_ != Item::message) {
                 close_item();
                 ++output_index_;
                 item_ = Item::message;
+                item_text_.clear();
                 active_item_id_ = "msg_" + job_id_ + "_" + std::to_string(output_index_);
-                transport_.write(sse_event_frame(
-                    "response.output_item.added",
-                    Json{{"type", "response.output_item.added"},
-                         {"output_index", output_index_},
-                         {"item",
-                          {{"id", active_item_id_},
-                           {"type", "message"},
-                           {"status", "in_progress"},
-                           {"role", "assistant"},
-                           {"content", Json::array()}}}}));
-                transport_.write(sse_event_frame(
-                    "response.content_part.added",
-                    Json{{"type", "response.content_part.added"},
-                         {"item_id", active_item_id_},
-                         {"output_index", output_index_},
-                         {"content_index", 0},
-                         {"part",
-                          {{"type", "output_text"}, {"text", ""}, {"annotations", Json::array()}}}}));
+                send_event("response.output_item.added",
+                           Json{{"type", "response.output_item.added"},
+                                {"output_index", output_index_},
+                                {"item",
+                                 {{"id", active_item_id_},
+                                  {"type", "message"},
+                                  {"status", "in_progress"},
+                                  {"role", "assistant"},
+                                  {"content", Json::array()}}}});
+                send_event("response.content_part.added",
+                           Json{{"type", "response.content_part.added"},
+                                {"item_id", active_item_id_},
+                                {"output_index", output_index_},
+                                {"content_index", 0},
+                                {"part",
+                                 {{"type", "output_text"}, {"text", ""}, {"annotations", Json::array()}}}});
             }
-            acc_.content += d.content;
-            transport_.write(sse_event_frame(
-                "response.output_text.delta",
-                Json{{"type", "response.output_text.delta"},
-                     {"item_id", active_item_id_},
-                     {"output_index", output_index_},
-                     {"content_index", 0},
-                     {"delta", d.content}}));
+            item_text_ += d.content;
+            send_event("response.output_text.delta",
+                       Json{{"type", "response.output_text.delta"},
+                            {"item_id", active_item_id_},
+                            {"output_index", output_index_},
+                            {"content_index", 0},
+                            {"delta", d.content}});
         }
         if (d.tool_call.has_value()) {
             const text::ToolCallDelta& tc = *d.tool_call;
@@ -302,123 +307,145 @@ class ResponsesSseWriter final {
                 ++output_index_;
                 item_ = Item::function_call;
                 active_tool_index_ = tc.index;
-                const std::size_t idx = acc_.tool_calls.size();
-                acc_.tool_calls.push_back(text::ToolCall{
-                    tc.id.value_or("call_" + std::to_string(tc.index)), tc.name.value_or(""), ""});
-                active_item_id_ = "fc_" + job_id_ + "_" + std::to_string(idx);
-                transport_.write(sse_event_frame(
-                    "response.output_item.added",
-                    Json{{"type", "response.output_item.added"},
-                         {"output_index", output_index_},
-                         {"item",
-                          {{"id", active_item_id_},
-                           {"type", "function_call"},
-                           {"status", "in_progress"},
-                           {"call_id", acc_.tool_calls.back().id},
-                           {"name", acc_.tool_calls.back().name},
-                           {"arguments", ""}}}}));
+                item_tool_ = text::ToolCall{
+                    tc.id.value_or("call_" + std::to_string(tc.index)), tc.name.value_or(""), ""};
+                active_item_id_ = "fc_" + job_id_ + "_" + std::to_string(output_index_);
+                send_event("response.output_item.added",
+                           Json{{"type", "response.output_item.added"},
+                                {"output_index", output_index_},
+                                {"item",
+                                 {{"id", active_item_id_},
+                                  {"type", "function_call"},
+                                  {"status", "in_progress"},
+                                  {"call_id", item_tool_.id},
+                                  {"name", item_tool_.name},
+                                  {"arguments", ""}}}});
             }
             if (!tc.arguments.empty()) {
-                acc_.tool_calls.back().arguments += tc.arguments;
-                transport_.write(sse_event_frame(
-                    "response.function_call_arguments.delta",
-                    Json{{"type", "response.function_call_arguments.delta"},
-                         {"item_id", active_item_id_},
-                         {"output_index", output_index_},
-                         {"delta", tc.arguments}}));
+                item_tool_.arguments += tc.arguments;
+                send_event("response.function_call_arguments.delta",
+                           Json{{"type", "response.function_call_arguments.delta"},
+                                {"item_id", active_item_id_},
+                                {"output_index", output_index_},
+                                {"delta", tc.arguments}});
             }
         }
     }
 
-    void finish(const std::optional<std::string>& finish_reason, int output_tokens) {
+    void finish(int output_tokens) {
         close_item();
-        acc_.finish_reason = finish_reason;
-        const Json completed = responses_object_json(job_id_, created_, model_id_, acc_,
-                                                     input_tokens_, output_tokens, "completed");
-        transport_.write(sse_event_frame(
-            "response.completed", Json{{"type", "response.completed"}, {"response", completed}}));
+        if (completed_output_.empty()) {
+            completed_output_.push_back(Json{
+                {"id", "msg_" + job_id_ + "_0"},
+                {"type", "message"},
+                {"status", "completed"},
+                {"role", "assistant"},
+                {"content", Json::array({Json{{"type", "output_text"},
+                                              {"text", ""},
+                                              {"annotations", Json::array()}}})}});
+        }
+        Json completed{{"id", "resp_" + job_id_},
+                       {"object", "response"},
+                       {"created_at", created_},
+                       {"status", "completed"},
+                       {"model", model_id_},
+                       {"output", completed_output_},
+                       {"usage",
+                        {{"input_tokens", input_tokens_},
+                         {"output_tokens", output_tokens},
+                         {"total_tokens", input_tokens_ + output_tokens}}}};
+        send_event("response.completed",
+                   Json{{"type", "response.completed"}, {"response", std::move(completed)}});
+    }
+
+    void fail(std::string_view message, int output_tokens) {
+        close_item();
+        Json failed = responses_object_json(job_id_, created_, model_id_, {}, input_tokens_,
+                                            output_tokens, "failed");
+        failed["error"] = Json{{"code", "server_error"}, {"message", message}};
+        send_event("response.failed",
+                   Json{{"type", "response.failed"}, {"response", std::move(failed)}});
     }
 
   private:
     enum class Item { none, reasoning, message, function_call };
 
+    void send_event(std::string_view event, Json payload) {
+        payload["sequence_number"] = seq_++;
+        transport_.write(sse_event_frame(event, payload));
+    }
+
     void close_item() {
         if (item_ == Item::none) return;
         if (item_ == Item::reasoning) {
-            transport_.write(sse_event_frame(
-                "response.reasoning_summary_text.done",
-                Json{{"type", "response.reasoning_summary_text.done"},
-                     {"item_id", active_item_id_},
-                     {"output_index", output_index_},
-                     {"summary_index", 0},
-                     {"text", acc_.reasoning_content}}));
-            transport_.write(sse_event_frame(
-                "response.reasoning_summary_part.done",
-                Json{{"type", "response.reasoning_summary_part.done"},
-                     {"item_id", active_item_id_},
-                     {"output_index", output_index_},
-                     {"summary_index", 0},
-                     {"part", {{"type", "summary_text"}, {"text", acc_.reasoning_content}}}}));
-            transport_.write(sse_event_frame(
-                "response.output_item.done",
-                Json{{"type", "response.output_item.done"},
-                     {"output_index", output_index_},
-                     {"item",
-                      {{"id", active_item_id_},
-                       {"type", "reasoning"},
-                       {"status", "completed"},
-                       {"summary", Json::array({Json{{"type", "summary_text"},
-                                                     {"text", acc_.reasoning_content}}})}}}}));
+            send_event("response.reasoning_summary_text.done",
+                       Json{{"type", "response.reasoning_summary_text.done"},
+                            {"item_id", active_item_id_},
+                            {"output_index", output_index_},
+                            {"summary_index", 0},
+                            {"text", item_reasoning_}});
+            send_event("response.reasoning_summary_part.done",
+                       Json{{"type", "response.reasoning_summary_part.done"},
+                            {"item_id", active_item_id_},
+                            {"output_index", output_index_},
+                            {"summary_index", 0},
+                            {"part", {{"type", "summary_text"}, {"text", item_reasoning_}}}});
+            Json done_item{{"id", active_item_id_},
+                           {"type", "reasoning"},
+                           {"status", "completed"},
+                           {"summary", Json::array({Json{{"type", "summary_text"},
+                                                         {"text", item_reasoning_}}})}};
+            send_event("response.output_item.done",
+                       Json{{"type", "response.output_item.done"},
+                            {"output_index", output_index_},
+                            {"item", done_item}});
+            completed_output_.push_back(std::move(done_item));
         } else if (item_ == Item::message) {
-            transport_.write(sse_event_frame(
-                "response.output_text.done",
-                Json{{"type", "response.output_text.done"},
-                     {"item_id", active_item_id_},
-                     {"output_index", output_index_},
-                     {"content_index", 0},
-                     {"text", acc_.content}}));
-            transport_.write(sse_event_frame(
-                "response.content_part.done",
-                Json{{"type", "response.content_part.done"},
-                     {"item_id", active_item_id_},
-                     {"output_index", output_index_},
-                     {"content_index", 0},
-                     {"part",
-                      {{"type", "output_text"},
-                       {"text", acc_.content},
-                       {"annotations", Json::array()}}}}));
-            transport_.write(sse_event_frame(
-                "response.output_item.done",
-                Json{{"type", "response.output_item.done"},
-                     {"output_index", output_index_},
-                     {"item",
-                      {{"id", active_item_id_},
-                       {"type", "message"},
-                       {"status", "completed"},
-                       {"role", "assistant"},
-                       {"content",
-                        Json::array({Json{{"type", "output_text"},
-                                          {"text", acc_.content},
-                                          {"annotations", Json::array()}}})}}}}));
+            send_event("response.output_text.done",
+                       Json{{"type", "response.output_text.done"},
+                            {"item_id", active_item_id_},
+                            {"output_index", output_index_},
+                            {"content_index", 0},
+                            {"text", item_text_}});
+            send_event("response.content_part.done",
+                       Json{{"type", "response.content_part.done"},
+                            {"item_id", active_item_id_},
+                            {"output_index", output_index_},
+                            {"content_index", 0},
+                            {"part",
+                             {{"type", "output_text"},
+                              {"text", item_text_},
+                              {"annotations", Json::array()}}}});
+            Json done_item{{"id", active_item_id_},
+                           {"type", "message"},
+                           {"status", "completed"},
+                           {"role", "assistant"},
+                           {"content",
+                            Json::array({Json{{"type", "output_text"},
+                                              {"text", item_text_},
+                                              {"annotations", Json::array()}}})}};
+            send_event("response.output_item.done",
+                       Json{{"type", "response.output_item.done"},
+                            {"output_index", output_index_},
+                            {"item", done_item}});
+            completed_output_.push_back(std::move(done_item));
         } else if (item_ == Item::function_call) {
-            const text::ToolCall& tc = acc_.tool_calls.back();
-            transport_.write(sse_event_frame(
-                "response.function_call_arguments.done",
-                Json{{"type", "response.function_call_arguments.done"},
-                     {"item_id", active_item_id_},
-                     {"output_index", output_index_},
-                     {"arguments", tc.arguments}}));
-            transport_.write(sse_event_frame(
-                "response.output_item.done",
-                Json{{"type", "response.output_item.done"},
-                     {"output_index", output_index_},
-                     {"item",
-                      {{"id", active_item_id_},
-                       {"type", "function_call"},
-                       {"status", "completed"},
-                       {"call_id", tc.id},
-                       {"name", tc.name},
-                       {"arguments", tc.arguments}}}}));
+            send_event("response.function_call_arguments.done",
+                       Json{{"type", "response.function_call_arguments.done"},
+                            {"item_id", active_item_id_},
+                            {"output_index", output_index_},
+                            {"arguments", item_tool_.arguments}});
+            Json done_item{{"id", active_item_id_},
+                           {"type", "function_call"},
+                           {"status", "completed"},
+                           {"call_id", item_tool_.id},
+                           {"name", item_tool_.name},
+                           {"arguments", item_tool_.arguments}};
+            send_event("response.output_item.done",
+                       Json{{"type", "response.output_item.done"},
+                            {"output_index", output_index_},
+                            {"item", done_item}});
+            completed_output_.push_back(std::move(done_item));
         }
         item_ = Item::none;
     }
@@ -428,11 +455,15 @@ class ResponsesSseWriter final {
     int64_t created_ = 0;
     std::string model_id_;
     int input_tokens_ = 0;
-    text::Completion acc_;
     Item item_ = Item::none;
     std::string active_item_id_;
+    std::string item_reasoning_;
+    std::string item_text_;
+    text::ToolCall item_tool_;
+    Json completed_output_ = Json::array();
     int output_index_ = -1;
     int active_tool_index_ = -1;
+    int seq_ = 0;
 };
 
 struct StreamState {
@@ -582,15 +613,17 @@ void ChatService::handle_count_tokens(const httplib::Request& req, httplib::Resp
         }
         const Json chat_body = anthropic_to_chat_body(body, /*require_max_tokens=*/false);
         const ChatRequest parsed = parse_request(chat_body, fmt_, max_model_len_, sampling_defaults_,
-                                                 image_options_, structured_outputs_);
+                                                 image_options_, structured_outputs_,
+                                                 /*check_room=*/false);
         send_json(res, 200, Json{{"input_tokens", static_cast<int>(parsed.prompt_ids.size())}});
     } catch (const BadRequest& e) {
-        send_error(res, e.status, e.what(), e.param);
+        send_protocol_error(res, ApiProtocol::anthropic_messages, e.status, e.what(), e.param);
     } catch (const text::ChatError& e) {
-        send_error(res, 400, e.what(), e.param);
+        send_protocol_error(res, ApiProtocol::anthropic_messages, 400, e.what(), e.param);
     } catch (const std::exception& e) {
         log::error(std::string("count_tokens error: ") + e.what());
-        send_error(res, 500, std::string("internal error: ") + e.what());
+        send_protocol_error(res, ApiProtocol::anthropic_messages, 500,
+                            std::string("internal error: ") + e.what());
     }
 }
 
@@ -623,17 +656,17 @@ void ChatService::handle_protocol(const httplib::Request& req, httplib::Response
                 grammar_.create_constraint(parsed.response_format, parsed.prefill_ids);
         }
     } catch (const BadRequest& e) {
-        send_error(res, e.status, e.what(), e.param);
+        send_protocol_error(res, protocol, e.status, e.what(), e.param);
         return;
     } catch (const text::ChatError& e) {
-        send_error(res, 400, e.what(), e.param);
+        send_protocol_error(res, protocol, 400, e.what(), e.param);
         return;
     } catch (const text::GrammarError& e) {
-        send_error(res, 400, e.what(), "response_format");
+        send_protocol_error(res, protocol, 400, e.what(), "response_format");
         return;
     } catch (const std::exception& e) {
         log::error(std::string("completions error: ") + e.what());
-        send_error(res, 500, std::string("internal error: ") + e.what());
+        send_protocol_error(res, protocol, 500, std::string("internal error: ") + e.what());
         return;
     }
 
@@ -641,7 +674,7 @@ void ChatService::handle_protocol(const httplib::Request& req, httplib::Response
         complete(req, res, std::move(parsed), protocol);
     } catch (const std::exception& e) {
         log::error(std::string("completions error: ") + e.what());
-        send_error(res, 500, std::string("internal error: ") + e.what());
+        send_protocol_error(res, protocol, 500, std::string("internal error: ") + e.what());
     }
 }
 
@@ -651,7 +684,7 @@ void ChatService::complete(const httplib::Request& req, httplib::Response& res, 
                                      request.sampling, std::move(request.images));
     if (!scheduler_.submit(job)) {
         res.set_header("Retry-After", "1");
-        send_error(res, 503, "server busy: request queue is full");
+        send_protocol_error(res, protocol, 503, "server busy: request queue is full");
         return;
     }
 
@@ -675,7 +708,7 @@ void ChatService::complete(const httplib::Request& req, httplib::Response& res, 
         }
         log_completion(*x);
         if (x->failure.has_value()) {
-            send_error(res, 500, *x->failure);
+            send_protocol_error(res, x->protocol, 500, *x->failure);
             return;
         }
         const text::Completion result = x->parser.result();
@@ -748,18 +781,11 @@ void ChatService::complete(const httplib::Request& req, httplib::Response& res, 
                 log_completion(ex);
                 try {
                     if (ex.failure.has_value()) {
-                        if (ex.protocol == ApiProtocol::anthropic_messages) {
+                        if (anth_writer) {
                             transport.write(sse_event_frame(
-                                "error", Json{{"type", "error"},
-                                              {"error",
-                                               {{"type", "api_error"}, {"message", *ex.failure}}}}));
-                        } else if (ex.protocol == ApiProtocol::openai_responses) {
-                            const Json failed = responses_object_json(
-                                ex.job->id, ex.created, model_id_, {}, input_tokens,
-                                ex.parser.num_tokens(), "failed");
-                            transport.write(sse_event_frame(
-                                "response.failed",
-                                Json{{"type", "response.failed"}, {"response", failed}}));
+                                "error", anthropic_error_body(500, *ex.failure)));
+                        } else if (resp_writer) {
+                            resp_writer->fail(*ex.failure, ex.parser.num_tokens());
                         } else {
                             transport.write(sse_frame(dump(error_body(500, *ex.failure))));
                             transport.write(sse_frame("[DONE]"));
@@ -767,7 +793,7 @@ void ChatService::complete(const httplib::Request& req, httplib::Response& res, 
                     } else if (anth_writer) {
                         anth_writer->finish(ex.parser.finish_reason(), ex.parser.num_tokens());
                     } else if (resp_writer) {
-                        resp_writer->finish(ex.parser.finish_reason(), ex.parser.num_tokens());
+                        resp_writer->finish(ex.parser.num_tokens());
                     } else {
                         transport.write(sse_frame(dump(chunk_json(
                             ex.job->id, ex.created, model_id_, Json::object(),

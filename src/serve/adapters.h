@@ -25,6 +25,9 @@ Json anthropic_message_json(std::string_view id, std::string_view model_id,
                             const text::Completion& result, int input_tokens,
                             int output_tokens);
 
+/// Build an Anthropic-formatted error JSON body (`{"type":"error","error":{...}}`).
+Json anthropic_error_body(int status, std::string_view message);
+
 /// Build a non-streaming or final OpenAI `/v1/responses` JSON object.
 Json responses_object_json(std::string_view id, int64_t created, std::string_view model_id,
                            const text::Completion& result, int input_tokens,

@@ -34,7 +34,7 @@ std::string flatten_text_blocks(const Json& content) {
     return out;
 }
 
-Json convert_anthropic_user_blocks(const Json& blocks, Json& out_messages) {
+void convert_anthropic_user_blocks(const Json& blocks, Json& out_messages) {
     Json user_parts = Json::array();
     auto flush_user = [&] {
         if (!user_parts.empty()) {
@@ -64,6 +64,13 @@ Json convert_anthropic_user_blocks(const Json& blocks, Json& out_messages) {
             }
             out_messages.push_back(
                 Json{{"role", "tool"}, {"tool_call_id", *call_id}, {"content", std::move(text)}});
+            if (content_it != block.end() && content_it->is_array()) {
+                for (const Json& sub : *content_it) {
+                    if (sub.is_object() && str_at(sub, "type") && *str_at(sub, "type") == "image") {
+                        user_parts.push_back(sub);
+                    }
+                }
+            }
         } else if (type && *type == "image") {
             user_parts.push_back(block);
         } else if (type && *type == "text") {
@@ -73,11 +80,11 @@ Json convert_anthropic_user_blocks(const Json& blocks, Json& out_messages) {
         }
     }
     flush_user();
-    return out_messages;
 }
 
 void convert_anthropic_assistant_blocks(const Json& blocks, Json& out_messages) {
     std::string text;
+    std::string thinking;
     Json tool_calls = Json::array();
     for (const Json& block : blocks) {
         if (!block.is_object()) {
@@ -87,6 +94,8 @@ void convert_anthropic_assistant_blocks(const Json& blocks, Json& out_messages) 
         const std::string* type = str_at(block, "type");
         if (type && *type == "text") {
             if (const std::string* t = str_at(block, "text")) text += *t;
+        } else if (type && *type == "thinking") {
+            if (const std::string* t = str_at(block, "thinking")) thinking += *t;
         } else if (type && *type == "tool_use") {
             const std::string* id = str_at(block, "id");
             const std::string* name = str_at(block, "name");
@@ -100,6 +109,7 @@ void convert_anthropic_assistant_blocks(const Json& blocks, Json& out_messages) 
         }
     }
     Json msg{{"role", "assistant"}, {"content", text}};
+    if (!thinking.empty()) msg["reasoning_content"] = std::move(thinking);
     if (!tool_calls.empty()) msg["tool_calls"] = std::move(tool_calls);
     out_messages.push_back(std::move(msg));
 }
@@ -333,7 +343,9 @@ Json responses_to_chat_body(const Json& body) {
         for (const Json& t : *tools) {
             if (!t.is_object()) continue;
             const std::string* type = str_at(t, "type");
-            if (type && *type != "function") continue;
+            if (type && *type != "function") {
+                throw BadRequest("unsupported tool type: " + *type, "tools");
+            }
             if (t.contains("function")) {
                 mapped.push_back(t);
                 continue;
@@ -428,6 +440,14 @@ Json anthropic_message_json(std::string_view id, std::string_view model_id,
                 {"stop_reason", anthropic_stop_reason(result.finish_reason)},
                 {"stop_sequence", nullptr},
                 {"usage", {{"input_tokens", input_tokens}, {"output_tokens", output_tokens}}}};
+}
+
+Json anthropic_error_body(int status, std::string_view message) {
+    const char* kind = status == 400 ? "invalid_request_error"
+                       : status == 404 ? "not_found_error"
+                       : status == 503 ? "overloaded_error"
+                                       : "api_error";
+    return Json{{"type", "error"}, {"error", {{"type", kind}, {"message", message}}}};
 }
 
 Json responses_object_json(std::string_view id, int64_t created, std::string_view model_id,
