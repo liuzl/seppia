@@ -12,7 +12,7 @@
 namespace seppia::gpu {
 
 namespace detail {
-int max_potential_cluster_size(int device_index);
+int max_potential_cluster_size() noexcept;
 }  // namespace detail
 
 Facts read(int device_index) {
@@ -88,8 +88,9 @@ Facts read(int device_index) {
         cluster_attr = 0;
     }
 #endif
+    constexpr int k_min_cluster_size = 16;
     f.has_clusters =
-        (cc >= 90 && cluster_attr != 0 && detail::max_potential_cluster_size(device_index) >= 16);
+        (cc >= 90 && cluster_attr != 0 && detail::max_potential_cluster_size() >= k_min_cluster_size);
 
 #if CUDART_VERSION >= 12080
     f.has_graph_conditionals =
