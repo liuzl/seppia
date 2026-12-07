@@ -396,6 +396,10 @@ Json responses_to_chat_body(const Json& body) {
             if (!t.is_object()) continue;
             const std::string* type = str_at(t, "type");
             if (type && *type != "function") {
+                // Codex CLI sends built-in `web_search` and `namespace` tool groups on every turn.
+                if (*type == "namespace" || *type == "web_search" || *type == "web_search_preview") {
+                    continue;
+                }
                 throw BadRequest("unsupported tool type: " + *type, "tools");
             }
             if (t.contains("function")) {
