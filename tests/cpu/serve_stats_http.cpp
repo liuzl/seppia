@@ -1,5 +1,6 @@
 #include "core/host/log.h"
 #include "engine/host/fake.h"
+#include "serve/adapters.h"
 #include "serve/http.h"
 #include "text/chat.h"
 #include "test_chat_format.h"
@@ -864,6 +865,63 @@ void test_anthropic_messages_and_openai_responses() {
     SEPPIA_TEST_CHECK(rs_res->body.find("event: response.created") != std::string::npos);
     SEPPIA_TEST_CHECK(rs_res->body.find("event: response.output_text.delta") != std::string::npos);
     SEPPIA_TEST_CHECK(rs_res->body.find("event: response.completed") != std::string::npos);
+
+    // 5b. /v1/responses stream + function_call
+    const Json resp_tool_req = {
+        {"model", "qwen4-test"},
+        {"instructions", "Use tools."},
+        {"tools", Json::array({Json{
+                      {"type", "function"},
+                      {"name", "get_weather"},
+                      {"description", "Get weather"},
+                      {"parameters", {{"type", "object"}, {"properties", {{"city", {{"type", "string"}}}}}}},
+                  }})},
+        {"input", Json::array({
+                      Json{{"type", "message"}, {"role", "user"}, {"content", "Weather?"}},
+                      Json{{"type", "message"}, {"role", "assistant"}, {"content", "Checking."}},
+                      Json{{"type", "function_call"}, {"call_id", "call_0"}, {"name", "get_weather"}, {"arguments", "{\"city\":\"Beijing\"}"}},
+                      Json{{"type", "function_call_output"}, {"call_id", "call_0"}, {"output", "20C"}},
+                      Json{{"type", "message"}, {"role", "user"}, {"content", "And Hangzhou?"}},
+                  })},
+        {"stream", true},
+        {"max_output_tokens", 128},
+    };
+    const auto rts_res = cli.Post("/v1/responses", resp_tool_req.dump(), "application/json");
+    SEPPIA_TEST_CHECK(rts_res != nullptr && rts_res->status == 200);
+    SEPPIA_TEST_CHECK(rts_res->body.find("event: response.function_call_arguments.delta") != std::string::npos);
+    SEPPIA_TEST_CHECK(rts_res->body.find("event: response.completed") != std::string::npos);
+
+    // 6. Multi-turn Anthropic tool_result with is_error + assistant message/function_call merge
+    const Json anth_multi = serve::anthropic_to_chat_body(Json{
+        {"max_tokens", 64},
+        {"messages", Json::array({
+                         Json{{"role", "user"}, {"content", "run ls"}},
+                         Json{{"role", "assistant"},
+                              {"content", Json::array({Json{{"type", "tool_use"},
+                                                            {"id", "tu_1"},
+                                                            {"name", "bash"},
+                                                            {"input", {{"command", "ls"}}}}})}},
+                         Json{{"role", "user"},
+                              {"content", Json::array({Json{{"type", "tool_result"},
+                                                            {"tool_use_id", "tu_1"},
+                                                            {"is_error", true},
+                                                            {"content", "permission denied"}}})}},
+                     })},
+    });
+    SEPPIA_TEST_EQ(anth_multi.at("messages").at(2).at("role").get<std::string>(), "tool");
+    SEPPIA_TEST_CHECK(anth_multi.at("messages").at(2).at("content").get<std::string>().find("[Tool Error]") !=
+                      std::string::npos);
+
+    const Json resp_merged = serve::responses_to_chat_body(resp_tool_req);
+    SEPPIA_TEST_EQ(resp_merged.at("messages").at(2).at("role").get<std::string>(), "assistant");
+    SEPPIA_TEST_EQ(resp_merged.at("messages").at(2).at("content").get<std::string>(), "Checking.");
+    SEPPIA_TEST_EQ(resp_merged.at("messages").at(2).at("tool_calls").size(), std::size_t{1});
+
+    // 7. 400 validation on missing required fields
+    const auto bad_m = cli.Post("/v1/messages", R"({"messages":[{"role":"user","content":"hi"}]})", "application/json");
+    SEPPIA_TEST_CHECK(bad_m != nullptr && bad_m->status == 400);
+    const auto bad_r = cli.Post("/v1/responses", R"({"instructions":"hi"})", "application/json");
+    SEPPIA_TEST_CHECK(bad_r != nullptr && bad_r->status == 400);
 
     server.stop();
 }
