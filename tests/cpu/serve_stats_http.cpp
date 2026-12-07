@@ -973,9 +973,20 @@ void test_anthropic_messages_and_openai_responses() {
     const auto bad_r = cli.Post("/v1/responses", R"({"instructions":"hi"})", "application/json");
     SEPPIA_TEST_CHECK(bad_r != nullptr && bad_r->status == 400);
     const auto bad_tool = cli.Post("/v1/responses",
-                                   R"({"input":"hi","tools":[{"type":"web_search"}]})",
+                                   R"({"input":"hi","tools":[{"type":"unknown_tool"}]})",
                                    "application/json");
     SEPPIA_TEST_CHECK(bad_tool != nullptr && bad_tool->status == 400);
+
+    const Json codex_tools_ok = serve::responses_to_chat_body(Json{
+        {"input", "hi"},
+        {"tools", Json::array({
+                      Json{{"type", "function"}, {"name", "exec_command"}, {"parameters", {{"type", "object"}}}},
+                      Json{{"type", "namespace"}, {"name", "multi_agent_v1"}, {"tools", Json::array()}},
+                      Json{{"type", "web_search"}, {"external_web_access", true}},
+                  })},
+    });
+    SEPPIA_TEST_EQ(codex_tools_ok.at("tools").size(), std::size_t{1});
+    SEPPIA_TEST_EQ(codex_tools_ok.at("tools").at(0).at("function").at("name").get<std::string>(), "exec_command");
     const auto bad_prev = cli.Post("/v1/responses",
                                    R"({"input":"hi","previous_response_id":"resp_1"})",
                                    "application/json");
