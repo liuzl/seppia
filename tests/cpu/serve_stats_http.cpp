@@ -935,6 +935,27 @@ void test_anthropic_messages_and_openai_responses() {
                                    R"({"input":"hi","tools":[{"type":"web_search"}]})",
                                    "application/json");
     SEPPIA_TEST_CHECK(bad_tool != nullptr && bad_tool->status == 400);
+    const auto bad_prev = cli.Post("/v1/responses",
+                                   R"({"input":"hi","previous_response_id":"resp_1"})",
+                                   "application/json");
+    SEPPIA_TEST_CHECK(bad_prev != nullptr && bad_prev->status == 400);
+    const auto bad_json_m = cli.Post("/v1/messages", "{not-json", "application/json");
+    SEPPIA_TEST_CHECK(bad_json_m != nullptr && bad_json_m->status == 400);
+    SEPPIA_TEST_EQ(Json::parse(bad_json_m->body).at("type").get<std::string>(), "error");
+
+    // 8. Responses max_output_tokens cut-off -> status: "incomplete"
+    Json trunc_req = resp_req;
+    trunc_req["max_output_tokens"] = 1;
+    const auto trunc_res = cli.Post("/v1/responses", trunc_req.dump(), "application/json");
+    SEPPIA_TEST_CHECK(trunc_res != nullptr && trunc_res->status == 200);
+    const Json trunc_body = Json::parse(trunc_res->body);
+    SEPPIA_TEST_EQ(trunc_body.at("status").get<std::string>(), "incomplete");
+    SEPPIA_TEST_EQ(trunc_body.at("incomplete_details").at("reason").get<std::string>(), "max_output_tokens");
+
+    trunc_req["stream"] = true;
+    const auto trunc_s_res = cli.Post("/v1/responses", trunc_req.dump(), "application/json");
+    SEPPIA_TEST_CHECK(trunc_s_res != nullptr && trunc_s_res->status == 200);
+    SEPPIA_TEST_CHECK(trunc_s_res->body.find("event: response.incomplete") != std::string::npos);
 
     server.stop();
 }
