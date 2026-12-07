@@ -338,17 +338,29 @@ class ResponsesSseWriter final {
 
     void finish(const std::optional<std::string>& finish_reason, int output_tokens) {
         const bool is_incomplete = finish_reason.has_value() && *finish_reason == "length";
-        close_item(is_incomplete ? "incomplete" : "completed");
-        if (completed_output_.empty()) {
-            completed_output_.push_back(Json{
-                {"id", "msg_" + job_id_ + "_0"},
-                {"type", "message"},
-                {"status", is_incomplete ? "incomplete" : "completed"},
-                {"role", "assistant"},
-                {"content", Json::array({Json{{"type", "output_text"},
-                                              {"text", ""},
-                                              {"annotations", Json::array()}}})}});
+        if (item_ == Item::none && completed_output_.empty()) {
+            ++output_index_;
+            item_ = Item::message;
+            item_text_.clear();
+            active_item_id_ = "msg_" + job_id_ + "_" + std::to_string(output_index_);
+            send_event("response.output_item.added",
+                       Json{{"type", "response.output_item.added"},
+                            {"output_index", output_index_},
+                            {"item",
+                             {{"id", active_item_id_},
+                              {"type", "message"},
+                              {"status", "in_progress"},
+                              {"role", "assistant"},
+                              {"content", Json::array()}}}});
+            send_event("response.content_part.added",
+                       Json{{"type", "response.content_part.added"},
+                            {"item_id", active_item_id_},
+                            {"output_index", output_index_},
+                            {"content_index", 0},
+                            {"part",
+                             {{"type", "output_text"}, {"text", ""}, {"annotations", Json::array()}}}});
         }
+        close_item(is_incomplete ? "incomplete" : "completed");
         const std::string status = is_incomplete ? "incomplete" : "completed";
         Json terminal{{"id", "resp_" + job_id_},
                       {"object", "response"},
@@ -371,6 +383,7 @@ class ResponsesSseWriter final {
         close_item("incomplete");
         Json failed = responses_object_json(job_id_, created_, model_id_, {}, input_tokens_,
                                             output_tokens, "failed");
+        failed["output"] = completed_output_;
         failed["error"] = Json{{"code", "server_error"}, {"message", message}};
         send_event("response.failed",
                    Json{{"type", "response.failed"}, {"response", std::move(failed)}});
@@ -655,10 +668,13 @@ void ChatService::handle_protocol(const httplib::Request& req, httplib::Response
             return;
         }
         if (!body.is_object()) throw BadRequest("request body must be a JSON object");
-        const Json chat_body =
+        const bool needs_translation = protocol == ApiProtocol::anthropic_messages ||
+                                       protocol == ApiProtocol::openai_responses;
+        const Json translated =
             protocol == ApiProtocol::anthropic_messages ? anthropic_to_chat_body(body)
             : protocol == ApiProtocol::openai_responses ? responses_to_chat_body(body)
-                                                        : body;
+                                                        : Json();
+        const Json& chat_body = needs_translation ? translated : body;
         parsed = parse_request(chat_body, fmt_, max_model_len_, sampling_defaults_, image_options_,
                                structured_outputs_);
         if (parsed.response_format.is_constrained()) {

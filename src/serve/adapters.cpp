@@ -65,8 +65,15 @@ void convert_anthropic_user_blocks(const Json& blocks, Json& out_messages) {
                 Json{{"role", "tool"}, {"tool_call_id", *call_id}, {"content", std::move(text)}});
             if (content_it != block.end() && content_it->is_array()) {
                 for (const Json& sub : *content_it) {
-                    if (sub.is_object() && str_at(sub, "type") && *str_at(sub, "type") == "image") {
+                    if (!sub.is_object()) continue;
+                    const std::string* sub_type = str_at(sub, "type");
+                    if (sub_type && *sub_type == "image") {
                         user_parts.push_back(sub);
+                    } else if (!sub_type || *sub_type != "text") {
+                        throw BadRequest(
+                            "unsupported tool_result content block type: " +
+                                (sub_type ? *sub_type : std::string("<missing>")),
+                            "messages");
                     }
                 }
             }
@@ -76,6 +83,10 @@ void convert_anthropic_user_blocks(const Json& blocks, Json& out_messages) {
             if (const std::string* t = str_at(block, "text")) {
                 user_parts.push_back(Json{{"type", "text"}, {"text", *t}});
             }
+        } else {
+            throw BadRequest(
+                "unsupported content block type: " + (type ? *type : std::string("<missing>")),
+                "messages");
         }
     }
     flush_user();
@@ -130,6 +141,10 @@ Json convert_responses_content(const Json& content) {
             }
         } else if (type && (*type == "input_image" || *type == "image_url" || *type == "image")) {
             parts.push_back(p);
+        } else {
+            throw BadRequest(
+                "unsupported content part type: " + (type ? *type : std::string("<missing>")),
+                "input");
         }
     }
     if (parts.size() == 1 && parts[0].contains("text")) return parts[0]["text"];
@@ -291,9 +306,18 @@ Json responses_to_chat_body(const Json& body) {
         messages.push_back(Json{{"role", "user"}, {"content", *input_it}});
     } else if (input_it->is_array()) {
         Json pending_calls = Json::array();
+        Json pending_tool_images = Json::array();
+        auto flush_tool_images = [&] {
+            if (!pending_tool_images.empty()) {
+                messages.push_back(
+                    Json{{"role", "user"}, {"content", std::move(pending_tool_images)}});
+                pending_tool_images = Json::array();
+            }
+        };
         for (const Json& item : *input_it) {
             if (item.is_string()) {
                 flush_pending_assistant(pending_calls, messages);
+                flush_tool_images();
                 messages.push_back(Json{{"role", "user"}, {"content", item}});
                 continue;
             }
@@ -303,6 +327,7 @@ Json responses_to_chat_body(const Json& body) {
 
             if ((!type || *type == "message") && role) {
                 flush_pending_assistant(pending_calls, messages);
+                flush_tool_images();
                 const std::string mapped_role = (*role == "developer") ? "system" : *role;
                 const auto content_it = item.find("content");
                 Json content = (content_it == item.end() || content_it->is_null())
@@ -310,6 +335,7 @@ Json responses_to_chat_body(const Json& body) {
                                    : convert_responses_content(*content_it);
                 messages.push_back(Json{{"role", mapped_role}, {"content", std::move(content)}});
             } else if (type && *type == "function_call") {
+                flush_tool_images();
                 const std::string* call_id = str_at(item, "call_id");
                 if (!call_id) call_id = str_at(item, "id");
                 const std::string* name = str_at(item, "name");
@@ -334,11 +360,28 @@ Json responses_to_chat_body(const Json& body) {
                                              : flatten_text_blocks(*out_it);
                 messages.push_back(
                     Json{{"role", "tool"}, {"tool_call_id", *call_id}, {"content", text}});
+                if (out_it != item.end() && out_it->is_array()) {
+                    for (const Json& sub : *out_it) {
+                        if (!sub.is_object()) continue;
+                        const std::string* sub_type = str_at(sub, "type");
+                        if (sub_type && (*sub_type == "input_image" || *sub_type == "image_url" ||
+                                         *sub_type == "image")) {
+                            pending_tool_images.push_back(sub);
+                        } else if (!sub_type || (*sub_type != "input_text" &&
+                                                *sub_type != "output_text" && *sub_type != "text")) {
+                            throw BadRequest(
+                                "unsupported function_call_output part type: " +
+                                    (sub_type ? *sub_type : std::string("<missing>")),
+                                "input");
+                        }
+                    }
+                }
             } else if (type && *type == "reasoning") {
                 continue;
             }
         }
         flush_pending_assistant(pending_calls, messages);
+        flush_tool_images();
     } else {
         throw BadRequest("'input' must be a string or an array", "input");
     }
@@ -388,7 +431,13 @@ Json responses_to_chat_body(const Json& body) {
         if (const auto fmt = text->find("format"); fmt != text->end() && fmt->is_object()) {
             const std::string* type = str_at(*fmt, "type");
             if (type && *type == "json_schema") {
-                Json js{{"schema", fmt->value("schema", Json::object())}};
+                const auto schema_it = fmt->find("schema");
+                if (schema_it == fmt->end() || !schema_it->is_object()) {
+                    throw BadRequest(
+                        "text.format requires an object 'schema' when type is 'json_schema'",
+                        "text");
+                }
+                Json js{{"schema", *schema_it}};
                 if (const std::string* name = str_at(*fmt, "name")) js["name"] = *name;
                 if (fmt->contains("strict")) js["strict"] = (*fmt)["strict"];
                 out["response_format"] = Json{{"type", "json_schema"}, {"json_schema", std::move(js)}};
