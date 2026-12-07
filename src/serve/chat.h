@@ -3,6 +3,7 @@
 #include "engine/host/scheduler.h"
 #include "seppia/engine.h"
 #include "serve/openai.h"
+#include "serve/protocol.h"
 #include "text/chat.h"
 #include "text/grammar.h"
 
@@ -15,12 +16,6 @@ struct Response;
 }  // namespace httplib
 
 namespace seppia::serve {
-
-enum class ApiProtocol {
-    chat_completions,
-    anthropic_messages,
-    openai_responses,
-};
 
 struct ServerOptions {
     int max_queue = 4;
