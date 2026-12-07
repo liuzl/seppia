@@ -408,7 +408,9 @@ Json responses_to_chat_body(const Json& body) {
     return out;
 }
 
-std::string anthropic_stop_reason(const std::optional<std::string>& finish_reason) {
+std::string anthropic_stop_reason(const std::optional<std::string>& finish_reason,
+                                  bool has_stop_sequence) {
+    if (has_stop_sequence) return "stop_sequence";
     if (!finish_reason.has_value()) return "end_turn";
     if (*finish_reason == "length") return "max_tokens";
     if (*finish_reason == "tool_calls") return "tool_use";
@@ -447,8 +449,9 @@ Json anthropic_message_json(std::string_view id, std::string_view model_id,
                 {"role", "assistant"},
                 {"model", model_id},
                 {"content", std::move(content)},
-                {"stop_reason", anthropic_stop_reason(result.finish_reason)},
-                {"stop_sequence", nullptr},
+                {"stop_reason",
+                 anthropic_stop_reason(result.finish_reason, result.stop_sequence.has_value())},
+                {"stop_sequence", result.stop_sequence ? Json(*result.stop_sequence) : Json(nullptr)},
                 {"usage", {{"input_tokens", input_tokens}, {"output_tokens", output_tokens}}}};
 }
 
@@ -474,8 +477,9 @@ Json responses_object_json(std::string_view id, int64_t created, std::string_vie
     Json output = Json::array();
     if (resolved_status == "completed" || resolved_status == "incomplete") {
         if (!result.reasoning_content.empty()) {
+            const std::size_t idx = output.size();
             output.push_back(Json{
-                {"id", std::string("rs_") + std::string(id)},
+                {"id", std::string("rs_") + std::string(id) + "_" + std::to_string(idx)},
                 {"type", "reasoning"},
                 {"status", resolved_status},
                 {"summary", Json::array({Json{{"type", "summary_text"},
@@ -483,8 +487,9 @@ Json responses_object_json(std::string_view id, int64_t created, std::string_vie
         }
         if (!result.content.empty() ||
             (result.reasoning_content.empty() && result.tool_calls.empty())) {
+            const std::size_t idx = output.size();
             output.push_back(Json{
-                {"id", std::string("msg_") + std::string(id)},
+                {"id", std::string("msg_") + std::string(id) + "_" + std::to_string(idx)},
                 {"type", "message"},
                 {"status", resolved_status},
                 {"role", "assistant"},
@@ -492,9 +497,9 @@ Json responses_object_json(std::string_view id, int64_t created, std::string_vie
                                               {"text", result.content},
                                               {"annotations", Json::array()}}})}});
         }
-        for (std::size_t i = 0; i < result.tool_calls.size(); ++i) {
-            const text::ToolCall& tc = result.tool_calls[i];
-            output.push_back(Json{{"id", std::string("fc_") + std::string(id) + "_" + std::to_string(i)},
+        for (const text::ToolCall& tc : result.tool_calls) {
+            const std::size_t idx = output.size();
+            output.push_back(Json{{"id", std::string("fc_") + std::string(id) + "_" + std::to_string(idx)},
                                   {"type", "function_call"},
                                   {"status", resolved_status},
                                   {"call_id", tc.id},

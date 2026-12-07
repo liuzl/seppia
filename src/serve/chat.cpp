@@ -192,13 +192,16 @@ class AnthropicSseWriter final {
         }
     }
 
-    void finish(const std::optional<std::string>& finish_reason, int output_tokens) {
+    void finish(const std::optional<std::string>& finish_reason,
+                const std::optional<std::string>& stop_sequence, int output_tokens) {
         close_block();
         transport_.write(sse_event_frame(
             "message_delta",
             Json{{"type", "message_delta"},
                  {"delta",
-                  {{"stop_reason", anthropic_stop_reason(finish_reason)}, {"stop_sequence", nullptr}}},
+                  {{"stop_reason",
+                    anthropic_stop_reason(finish_reason, stop_sequence.has_value())},
+                   {"stop_sequence", stop_sequence ? Json(*stop_sequence) : Json(nullptr)}}},
                  {"usage", {{"output_tokens", output_tokens}}}}));
         transport_.write(sse_event_frame("message_stop", Json{{"type", "message_stop"}}));
     }
@@ -798,7 +801,8 @@ void ChatService::complete(const httplib::Request& req, httplib::Response& res, 
                             transport.write(sse_frame("[DONE]"));
                         }
                     } else if (anth_writer) {
-                        anth_writer->finish(ex.parser.finish_reason(), ex.parser.num_tokens());
+                        anth_writer->finish(ex.parser.finish_reason(), ex.parser.stop_sequence(),
+                                            ex.parser.num_tokens());
                     } else if (resp_writer) {
                         resp_writer->finish(ex.parser.finish_reason(), ex.parser.num_tokens());
                     } else {

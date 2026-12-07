@@ -18,7 +18,8 @@ Json anthropic_to_chat_body(const Json& body, bool require_max_tokens = true);
 Json responses_to_chat_body(const Json& body);
 
 /// Map an OpenAI finish_reason (`stop`, `length`, `tool_calls`) to Anthropic `stop_reason`.
-std::string anthropic_stop_reason(const std::optional<std::string>& finish_reason);
+std::string anthropic_stop_reason(const std::optional<std::string>& finish_reason,
+                                  bool has_stop_sequence = false);
 
 /// Build a non-streaming Anthropic `/v1/messages` JSON response.
 Json anthropic_message_json(std::string_view id, std::string_view model_id,
