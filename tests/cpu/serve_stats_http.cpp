@@ -777,6 +777,37 @@ void test_response_format_parsing_and_toggle() {
     server.stop();
 }
 
+struct NamedSseEvent {
+    std::string event;
+    Json data;
+};
+
+std::vector<NamedSseEvent> parse_named_sse(const std::string& body) {
+    std::vector<NamedSseEvent> events;
+    std::size_t start = 0;
+    while (start < body.size()) {
+        std::size_t sep = body.find("\n\n", start);
+        std::string frame = sep == std::string::npos ? body.substr(start) : body.substr(start, sep - start);
+        start = sep == std::string::npos ? body.size() : sep + 2;
+        if (frame.empty()) continue;
+        std::string ev;
+        std::string data;
+        std::size_t line_start = 0;
+        while (line_start < frame.size()) {
+            std::size_t nl = frame.find('\n', line_start);
+            std::string line =
+                nl == std::string::npos ? frame.substr(line_start) : frame.substr(line_start, nl - line_start);
+            line_start = nl == std::string::npos ? frame.size() : nl + 1;
+            if (line.rfind("event: ", 0) == 0) ev = line.substr(7);
+            else if (line.rfind("data: ", 0) == 0) data = line.substr(6);
+        }
+        if (!ev.empty() && !data.empty()) {
+            events.push_back(NamedSseEvent{std::move(ev), Json::parse(data)});
+        }
+    }
+    return events;
+}
+
 void test_anthropic_messages_and_openai_responses() {
     const text::ChatFormat fmt = make_qwen_chat_format();
     FakeConfig cfg;
@@ -784,6 +815,9 @@ void test_anthropic_messages_and_openai_responses() {
     cfg.max_ctx_tokens = 65536;
     cfg.responder = [&](const Prompt& p) {
         const std::string rendered = fmt.tokenizer().decode(p.ids);
+        if (rendered.find("show thinking") != std::string::npos) {
+            return fmt.tokenizer().encode("step one</think>\n\nfinal answer<|im_end|>", true);
+        }
         if (rendered.find("get_weather") != std::string::npos) {
             return fmt.tokenizer().encode(
                 "</think>\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\nHangzhou\n</parameter>\n</function>\n</tool_call><|im_end|>",
@@ -837,10 +871,17 @@ void test_anthropic_messages_and_openai_responses() {
     };
     const auto ms_res = cli.Post("/v1/messages", anth_tool_req.dump(), "application/json");
     SEPPIA_TEST_CHECK(ms_res != nullptr && ms_res->status == 200);
-    SEPPIA_TEST_CHECK(ms_res->body.find("event: message_start") != std::string::npos);
-    SEPPIA_TEST_CHECK(ms_res->body.find("event: content_block_start") != std::string::npos);
-    SEPPIA_TEST_CHECK(ms_res->body.find("\"tool_use\"") != std::string::npos);
-    SEPPIA_TEST_CHECK(ms_res->body.find("event: message_stop") != std::string::npos);
+    const std::vector<NamedSseEvent> ms_events = parse_named_sse(ms_res->body);
+    SEPPIA_TEST_CHECK(!ms_events.empty());
+    SEPPIA_TEST_EQ(ms_events.front().event, "message_start");
+    SEPPIA_TEST_EQ(ms_events.back().event, "message_stop");
+    bool saw_tool_use_block = false;
+    for (const NamedSseEvent& ev : ms_events) {
+        if (ev.event == "content_block_start" && ev.data.at("content_block").at("type") == "tool_use") {
+            saw_tool_use_block = true;
+        }
+    }
+    SEPPIA_TEST_CHECK(saw_tool_use_block);
 
     // 4. /v1/responses non-stream
     const Json resp_req = {
@@ -955,7 +996,84 @@ void test_anthropic_messages_and_openai_responses() {
     trunc_req["stream"] = true;
     const auto trunc_s_res = cli.Post("/v1/responses", trunc_req.dump(), "application/json");
     SEPPIA_TEST_CHECK(trunc_s_res != nullptr && trunc_s_res->status == 200);
-    SEPPIA_TEST_CHECK(trunc_s_res->body.find("event: response.incomplete") != std::string::npos);
+    const std::vector<NamedSseEvent> trunc_events = parse_named_sse(trunc_s_res->body);
+    SEPPIA_TEST_CHECK(!trunc_events.empty());
+    SEPPIA_TEST_EQ(trunc_events.back().event, "response.incomplete");
+    SEPPIA_TEST_EQ(trunc_events.back().data.at("response").at("status").get<std::string>(), "incomplete");
+    SEPPIA_TEST_EQ(
+        trunc_events.back().data.at("response").at("incomplete_details").at("reason").get<std::string>(),
+        "max_output_tokens");
+    for (std::size_t i = 0; i < trunc_events.size(); ++i) {
+        SEPPIA_TEST_EQ(trunc_events[i].data.at("sequence_number").get<std::size_t>(), i);
+    }
+
+    // 9. Thinking / reasoning_content across Anthropic and Responses (non-stream + stream)
+    const Json anth_think_req = {
+        {"model", "qwen4-test"},
+        {"max_tokens", 128},
+        {"messages", Json::array({Json{{"role", "user"}, {"content", "show thinking"}}})},
+    };
+    const auto mt_res = cli.Post("/v1/messages", anth_think_req.dump(), "application/json");
+    SEPPIA_TEST_CHECK(mt_res != nullptr && mt_res->status == 200);
+    const Json mt_body = Json::parse(mt_res->body);
+    SEPPIA_TEST_EQ(mt_body.at("content").at(0).at("type").get<std::string>(), "thinking");
+    SEPPIA_TEST_EQ(mt_body.at("content").at(0).at("thinking").get<std::string>(), "step one");
+    SEPPIA_TEST_EQ(mt_body.at("content").at(0).at("signature").get<std::string>(), "");
+    SEPPIA_TEST_EQ(mt_body.at("content").at(1).at("type").get<std::string>(), "text");
+    SEPPIA_TEST_EQ(mt_body.at("content").at(1).at("text").get<std::string>(), "final answer");
+
+    Json anth_think_stream = anth_think_req;
+    anth_think_stream["stream"] = true;
+    const auto mts_res = cli.Post("/v1/messages", anth_think_stream.dump(), "application/json");
+    SEPPIA_TEST_CHECK(mts_res != nullptr && mts_res->status == 200);
+    const std::vector<NamedSseEvent> mts_events = parse_named_sse(mts_res->body);
+    bool saw_thinking_delta = false;
+    bool saw_text_delta = false;
+    for (const NamedSseEvent& ev : mts_events) {
+        if (ev.event == "content_block_delta") {
+            const std::string dtype = ev.data.at("delta").at("type").get<std::string>();
+            if (dtype == "thinking_delta") saw_thinking_delta = true;
+            if (dtype == "text_delta") saw_text_delta = true;
+        }
+    }
+    SEPPIA_TEST_CHECK(saw_thinking_delta && saw_text_delta);
+
+    const Json resp_think_req = {
+        {"model", "qwen4-test"},
+        {"input", "show thinking"},
+        {"max_output_tokens", 128},
+    };
+    const auto rt_res = cli.Post("/v1/responses", resp_think_req.dump(), "application/json");
+    SEPPIA_TEST_CHECK(rt_res != nullptr && rt_res->status == 200);
+    const Json rt_body = Json::parse(rt_res->body);
+    SEPPIA_TEST_EQ(rt_body.at("output").at(0).at("type").get<std::string>(), "reasoning");
+    SEPPIA_TEST_CHECK(rt_body.at("output").at(0).at("id").get<std::string>().ends_with("_0"));
+    SEPPIA_TEST_EQ(rt_body.at("output").at(1).at("type").get<std::string>(), "message");
+    SEPPIA_TEST_CHECK(rt_body.at("output").at(1).at("id").get<std::string>().ends_with("_1"));
+
+    // 10. Anthropic stop_sequences -> stop_reason: "stop_sequence" + matched string
+    Json anth_stop_req = anth_req;
+    anth_stop_req["stop_sequences"] = Json::array({"from"});
+    const auto mstop_res = cli.Post("/v1/messages", anth_stop_req.dump(), "application/json");
+    SEPPIA_TEST_CHECK(mstop_res != nullptr && mstop_res->status == 200);
+    const Json mstop_body = Json::parse(mstop_res->body);
+    SEPPIA_TEST_EQ(mstop_body.at("stop_reason").get<std::string>(), "stop_sequence");
+    SEPPIA_TEST_EQ(mstop_body.at("stop_sequence").get<std::string>(), "from");
+    SEPPIA_TEST_EQ(mstop_body.at("content").at(0).at("text").get<std::string>(), "hello");
+
+    anth_stop_req["stream"] = true;
+    const auto mstops_res = cli.Post("/v1/messages", anth_stop_req.dump(), "application/json");
+    SEPPIA_TEST_CHECK(mstops_res != nullptr && mstops_res->status == 200);
+    const std::vector<NamedSseEvent> mstops_events = parse_named_sse(mstops_res->body);
+    bool saw_stop_seq_delta = false;
+    for (const NamedSseEvent& ev : mstops_events) {
+        if (ev.event == "message_delta") {
+            SEPPIA_TEST_EQ(ev.data.at("delta").at("stop_reason").get<std::string>(), "stop_sequence");
+            SEPPIA_TEST_EQ(ev.data.at("delta").at("stop_sequence").get<std::string>(), "from");
+            saw_stop_seq_delta = true;
+        }
+    }
+    SEPPIA_TEST_CHECK(saw_stop_seq_delta);
 
     server.stop();
 }
