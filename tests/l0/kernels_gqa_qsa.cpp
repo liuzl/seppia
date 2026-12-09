@@ -1450,6 +1450,11 @@ int main(int argc, char** argv) {
     test_qsa_fused_topk_exact(gpu, "radix_fallback_single", 2, 5000, 512, 1, 261);
     test_qsa_fused_topk_exact(gpu, "radix_fallback_multi", 4, 20000, 512, 1, 262);
     test_qsa_fused_topk_exact(gpu, "cand_eq_ties", 4, 20000, 512, 2, 263);
+    // Prefill-shaped launches (hundreds of rows, one CTA per row) through the radix fallback:
+    // the caller branches on meta[2] right before radix_select_slice_512 rewrites meta[], so a
+    // missing barrier there let slow warps take the wrong path and push n_gt past k (OOB write).
+    test_qsa_fused_topk_exact(gpu, "radix_fallback_prefill_rows", 512, 20000, 512, 1, 264);
+    test_qsa_fused_topk_exact(gpu, "cand_eq_ties_prefill_rows", 512, 20000, 512, 2, 265);
 
     struct SparsePrefillCase { kv::Format fmt; int ctx; int pos0; int budget; bool gate; uint64_t seed; };
     constexpr SparsePrefillCase k_sparse_prefill_cases[] = {

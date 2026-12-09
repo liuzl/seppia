@@ -828,6 +828,9 @@ __device__ __forceinline__ void find_hist2048_thresh_512(const uint32_t* hist, u
 __device__ __forceinline__ void radix_select_slice_512(
     const float* __restrict__ score_row, int lo, int hi, int k, uint32_t* hist, uint64_t* top_items,
     uint32_t* warp_buf, uint32_t* meta, int tid, int warp, int lane) {
+    // Callers branch on meta[] values (e.g. meta[2] > k_topk_smem_eq_cap) right before calling;
+    // wait until every thread has read them before thread 0 overwrites meta[0..3].
+    __syncthreads();
     if (tid == 0) {
         meta[0] = 0u;
         meta[1] = 0u;
@@ -893,6 +896,9 @@ template <bool k_global, bool k_narrow_bin>
 __device__ __forceinline__ void radix_select_u64_512(
     const uint64_t* items, uint32_t n_items, uint32_t tb, uint32_t n_gt, int k, uint32_t* hist,
     uint64_t* top_items, uint32_t* warp_buf, uint32_t* meta, int tid, int warp, int lane) {
+    // Same as radix_select_slice_512: callers read meta[] (branch condition, n_items, n_gt) just
+    // before this call, so all threads must be past those reads before thread 0 rewrites meta[].
+    __syncthreads();
     if constexpr (k_narrow_bin) {
         const uint32_t need = static_cast<uint32_t>(k) - n_gt;
         if (n_items <= need) {
